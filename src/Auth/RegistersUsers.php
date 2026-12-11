@@ -17,18 +17,23 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\Rules\Password;
 
 use Ellaisys\Cognito\AwsCognitoClient;
-use Ellaisys\Cognito\AwsCognitoUserPool;
 
 use Ellaisys\Cognito\Events\Auth\PreRegistrationEvent;
 use Ellaisys\Cognito\Events\Auth\PostRegistrationEvent;
 
 use Exception;
 use Illuminate\Validation\ValidationException;
-use Ellaisys\Cognito\Exceptions\InvalidUserFieldException;
 use Ellaisys\Cognito\Exceptions\AwsCognitoException;
 use Symfony\Component\HttpKernel\Exception\HttpException;
+
+enum RegistrationTypes: string
+{
+    case REGISTER = 'register';
+    case INVITE = 'invite';
+} // Enum ends
 
 trait RegistersUsers
 {
@@ -37,12 +42,7 @@ trait RegistersUsers
     /**
      * Private variable for Registration Type
      */
-    private string $registrationType = 'register';
-
-    /**
-     * private variable for password policy
-     */
-    private $passwordPolicy = null;
+    private RegistrationTypes $registrationType = RegistrationTypes::REGISTER;
 
     /**
      * Passed params
@@ -55,8 +55,7 @@ trait RegistersUsers
      *
      * @var string
      */
-    private string $statusMsg = 'Registration successful. Please verify your email to continue.';
-    private string $messageKey = 'messages.auth.registration_success';
+    private string $messageKey = 'cognito::messages.auth.registration_success';
 
     /**
      * Handle a registration invite for the application.
@@ -66,14 +65,12 @@ trait RegistersUsers
      */
     public function invite(Request $request, ?array $clientMetadata = null): mixed
     {
-        $this->registrationType = 'invite';
+        $this->registrationType = RegistrationTypes::INVITE;
         $this->redirectTo = config('cognito.routes.web.home_page');
-
-        $this->statusMsg = 'User invited successfully. An invitation email has been sent to the user.';
-        $this->messageKey = 'messages.auth.invitation_success';
+        $this->messageKey = 'cognito::messages.auth.invitation_success';
 
         return $this->register(
-            $request, $clientMetadata, true
+            $request, $clientMetadata
         );
 
     } //Function ends
@@ -84,8 +81,7 @@ trait RegistersUsers
      * @param  \Illuminate\Http\Request  $request
      * @return \Illuminate\Http\RedirectResponse|\Illuminate\Http\JsonResponse
      */
-    public function register(Request $request, ?array $clientMetadata = null,
-        bool $usePassedRegistrationType = false)
+    public function register(Request $request, ?array $clientMetadata = null): mixed
     {
         try {
             // Initialize variables
@@ -93,27 +89,22 @@ trait RegistersUsers
             $cognitoRegistered=false;
             $user = null;
 
-            //Set the registration type
-            if (!$usePassedRegistrationType) {
-                $this->registrationType = config('cognito.registration_type', 'register');
-            } //End if
-
             //Redirect to verification page if registration type is register
-            if ($this->registrationType=='register') {
+            if ($this->registrationType==RegistrationTypes::REGISTER) {
+                if (!config('cognito.registration_enabled', true)) {
+                    throw new HttpException(400, 'Registration is disabled.');
+                } //End if
+
                 $this->redirectTo = config('cognito.routes.web.register_verify_page');
             } //End if
 
             //Raise pre registration event
             $this->callPreRegistrationEvent($request);
 
-            //Get the password policy
-            $this->passwordPolicy = app()->make(AwsCognitoUserPool::class)->getPasswordPolicy(true);
-
             //Validate request
             $validator = Validator::make(
-                $request->all(), $this->rulesRegisterUser(), [
-                'regex' => 'Must contain atleast '.$this->passwordPolicy['message'],
-            ]);
+                $request->all(), $this->rulesRegisterUser()
+            );
             if ($validator->fails()) {
                 throw new ValidationException($validator);
             } //End if
@@ -131,7 +122,7 @@ trait RegistersUsers
             );
 
             if (!empty($cognitoRegistered)) {
-                $user = $this->createUserInDatastore($payload, $cognitoRegistered->toArray());
+                $user = $this->createUserInDatastore($payload, $cognitoRegistered);
             } else {
                 throw new AwsCognitoException('User registration failed in Cognito.');
             } //End if
@@ -147,7 +138,8 @@ trait RegistersUsers
             } else {
                 $returnValue = redirect()
                     ->route($this->redirectPath())
-                    ->with('status', $this->statusMsg)
+                    ->withInput($request->except('password', 'password_confirmation'))
+                    ->with('status', 'success')
                     ->with('message', trans($this->messageKey));
             } //End if
 
@@ -159,32 +151,18 @@ trait RegistersUsers
     } //Function ends
 
     /**
-     * Adds the newly created user to the default group (if one exists) in the config file.
-     *
-     * @param $username
-     * @return array
-     * @throws \Illuminate\Contracts\Container\BindingResolutionException
-     */
-    public function setDefaultGroup($username)
-    {
-        if (!empty(config('cognito.default_user_group', null))) {
-            return app()->make(AwsCognitoClient::class)->adminAddUserToGroup(
-                $username, config('cognito.default_user_group', null)
-            );
-        } //End if
-        return [];
-    } //Function ends
-
-    /**
      * Handle a registration request for the application.
      *
      * @param  \Illuminate\Support\Collection  $request
-     * @return \Illuminate\Http\Response
-     * @throws InvalidUserFieldException
+     * @return array
+     * @throws HttpException
      */
     public function createCognitoUser(Collection $request,
-        ?array $clientMetadata = null, ?string $groupname = null)
+        ?array $clientMetadata = null, ?string $groupname = null): array
     {
+        // Response object
+        $response = null;
+
         //Get the configuration for new user invitation message action.
         $messageAction = config('cognito.new_user_message_action', null);
 
@@ -200,27 +178,30 @@ trait RegistersUsers
             $password = $request->has($this->paramPassword)?$request[$this->paramPassword]:null;
         } // End if
 
-        if ($this->registrationType == 'invite') {
+        //Create AWS Cognito Client
+        $client = app()->make(AwsCognitoClient::class);
+
+        if ($this->registrationType == RegistrationTypes::INVITE) {
             //Invite User
-            return app()->make(AwsCognitoClient::class)->inviteUser(
+            $response = $client->inviteUser(
                 $request[$userKey], $password, $attributes,
                 $clientMetadata, $messageAction,
                 $groupname
             );
-        } elseif ($this->registrationType == 'register') {
+        } elseif ($this->registrationType == RegistrationTypes::REGISTER) {
             //Password is required for register
             if (empty($password)) {
                 $password = $this->generateRandomPassword();
             } //End if
 
             //Register User
-            return app()->make(AwsCognitoClient::class)->register(
+            $response = $client->register(
                 $request[$userKey], $password, $attributes,
                 $clientMetadata, $groupname
             );
-        } else {
-            throw new HttpException(400, 'Invalid registration type.');
         } //End if
+
+        return $response ? $response->toArray() : [];
     } //Function ends
 
     /**
@@ -254,7 +235,8 @@ trait RegistersUsers
      * @param  array  $cognitoRegistered
      * @return array
      */
-    protected function createUserInDatastore(array $payload, array $cognitoRegistered): array
+    final public function createUserInDatastore(array $payload,
+        array $cognitoRegistered): array
     {
         try {
             //Get the user model
@@ -263,13 +245,16 @@ trait RegistersUsers
             //Set the register type and registered at fields
             if (method_exists($model, 'hasRegistrationTrait')) {
                 $payload = array_merge($payload, [
-                    'register_type' => $this->registrationType,
+                    'register_type' => $this->registrationType->value,
                     'registered_at' => now(),
                 ]);
             } //End if
 
             //Build the local user data by adding the cognito registered data to it
-            $payload = array_merge($payload, $this->buildUserPayloadForDatastore($payload, $cognitoRegistered));
+            $payload = array_merge(
+                $payload, $this->buildUserPayloadForDatastore(
+                    $payload, $cognitoRegistered)
+                );
 
             //Create the user in local database
             $user = $model::create($payload);
@@ -287,32 +272,28 @@ trait RegistersUsers
      * @param array $cognitoRegistered
      * @return array
      */
-    private function buildUserPayloadForDatastore(array $payload, array $cognitoRegistered): array
+    private function buildUserPayloadForDatastore(array $payload,
+        array $cognitoRegistered): array
     {
-        try {
-            //Remove the password
-            if(!empty($payload[$this->paramPassword])) {
-                unset($payload[$this->paramPassword]);
-            } //End if
+        //Remove the password
+        if(!empty($payload[$this->paramPassword])) {
+            unset($payload[$this->paramPassword]);
+        } //End if
 
-            //Add cognito data to user data
-            if ($this->registrationType=='invite') {
-                $payload = array_merge(
-                        $payload,
-                        $this->buildInvitePayloadForDatastore($payload, $cognitoRegistered)
-                    );
-            } else {
-                $payload = array_merge(
-                        $payload,
-                        $this->buildRegisterPayloadForDatastore($payload, $cognitoRegistered)
-                    );
-            } //End if
+        //Add cognito data to user data
+        if ($this->registrationType==RegistrationTypes::INVITE) {
+            $payload = array_merge(
+                    $payload,
+                    $this->buildInvitePayloadForDatastore($payload, $cognitoRegistered)
+                );
+        } elseif ($this->registrationType==RegistrationTypes::REGISTER) {
+            $payload = array_merge(
+                    $payload,
+                    $this->buildRegisterPayloadForDatastore($payload, $cognitoRegistered)
+                );
+        } //End if
 
-            return $payload;
-        } catch (Exception $e) {
-            Log::error('RegistersUsers:buildUserPayloadForDatastore:Exception');
-            throw $e;
-        } //End try
+        return $payload;
     } //Function ends
 
     /**
@@ -322,7 +303,8 @@ trait RegistersUsers
      * @param array $cognitoRegistered
      * @return array
      */
-    private function buildInvitePayloadForDatastore(array $payload, array $cognitoRegistered): array
+    private function buildInvitePayloadForDatastore(array $payload,
+        array $cognitoRegistered): array
     {
         if (!isset($cognitoRegistered['User'])) {
             return [];
@@ -364,7 +346,8 @@ trait RegistersUsers
      * @param array $cognitoRegistered
      * @return array
      */
-    private function buildRegisterPayloadForDatastore(array $payload, array $cognitoRegistered): array
+    private function buildRegisterPayloadForDatastore(array $payload,
+        array $cognitoRegistered): array
     {
         //Get the user model
         $model = Auth::getProvider()->getModel();
@@ -383,46 +366,43 @@ trait RegistersUsers
      *
      * @return array
      */
-    public function rulesRegisterUser()
+    public function rulesRegisterUser(): array
     {
         $rules=[];
 
-        try {
-            //Get the registeration fields
-            $userFields = config('cognito.cognito_user_fields');
-            foreach ($userFields as $key => $value) {
-                if ($value!=null) {
-                    switch ($key) {
-                        case 'email':
-                            $rules = array_merge($rules, [ $value => 'required|email']);
-                            break;
+        //Get the registeration fields
+        $userFields = config('cognito.cognito_user_fields');
+        foreach ($userFields as $key => $value) {
+            if ($value!=null) {
+                switch ($key) {
+                    case 'email':
+                        $rules = array_merge($rules, [ $value => 'required|email']);
+                        break;
 
-                        case 'phone_number':
-                            $rules = array_merge($rules, [ $value => 'required|regex:/^\+[1-9]\d{1,14}$/']);
-                            break;
-                        
-                        default:
-                            $rules = array_merge($rules, [ $value => 'required']);
-                            break;
-                    } //End switch
-                } //End if
-            } //Loop ends
-
-            //Check the new user password config
-            if (config('cognito.force_new_user_password', true)) {
-                $rules = array_merge($rules, [ $this->paramPassword => 'required|confirmed|regex:'.$this->passwordPolicy['regex']]);
+                    case 'phone_number':
+                        break;
+                    
+                    default:
+                        $rules = array_merge($rules, [ $value => 'required']);
+                        break;
+                } //End switch
             } //End if
+        } //Loop ends
 
-            //Check the MFA setup config
-            if (config('cognito.mfa_setup')=="MFA_ENABLED" && empty($userFields['phone_number'])) {
-                throw new HttpException(400, 'ERROR_MFA_ENABLED_PHONE_MISSING');
-            } //End if
+        //Check the new user password config
+        if (config('cognito.force_new_user_password', true)) {
+            $rules = array_merge($rules, [ $this->paramPassword => [
+                'required', 'confirmed', Password::defaults()
+            ]]);
+        } //End if
 
-            return $rules;
-        } catch (Exception $e) {
-            Log::error('RegistersUsers:rulesRegisterUser:Exception');
-            throw $e;
-        } //End try
+        //Check for mandatory phone number requirement
+        if ($this->isPhoneNumberAllowed()) {
+            $rules = array_merge($rules, [ $userFields['phone_number'] => [
+                'required', 'regex:/^\+[1-9]\d{1,14}$/']]);
+        } //End if
+
+        return $rules;
     } //Function ends
 
     /**
@@ -435,7 +415,7 @@ trait RegistersUsers
     {
         //Raise pre registration event
         event(new PreRegistrationEvent(
-            $this->registrationType,
+            $this->registrationType->value,
             $request->except('password'),
             $request->ip()
         ));
@@ -452,7 +432,7 @@ trait RegistersUsers
     {
         //Raise post registration event
         event(new PostRegistrationEvent(
-            $this->registrationType,
+            $this->registrationType->value,
             $user,
             $request->except('password'),
             $request->ip()

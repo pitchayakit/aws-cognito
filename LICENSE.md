@@ -1,3 +1,7 @@
+
+> [!NOTE]
+> Last Updated: <!-- AUTO:last_updated -->2026-10-30<!-- /AUTO:last_updated -->
+
 MIT License
 
 Copyright (c) Ellai Information Systems Pvt Ltd, India <ellaisys@gmail.com>

@@ -54,23 +54,16 @@ class PostRegistrationEvent
         $this->user = $user;
         $this->data = $data;
         $this->ipAddress = $ipAddress;
-
-        // Log the event data for debugging purposes
-        Log::debug('PostRegistrationEvent fired', [
-            'type' => $this->type,
-            'user' => $this->user,
-            'data' => $this->data,
-            'ip_address' => $this->ipAddress,
-        ]);
     }
 
     /**
      * Get the channels the event should broadcast on.
      *
      * @return array<int, \Illuminate\Broadcasting\Channel>
+     * @codeCoverageIgnore
      */
     public function broadcastOn(): array
     {
         return [];
     }
-}
+} // Class ends

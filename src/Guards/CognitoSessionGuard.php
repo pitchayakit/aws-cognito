@@ -34,19 +34,18 @@ use Ellaisys\Cognito\Enums\CognitoAuthFlowTypes;
 use Ellaisys\Cognito\Enums\CognitoChallengeTypes;
 
 use Ellaisys\Cognito\Guards\Traits\BaseCognitoGuard;
-use Ellaisys\Cognito\Guards\Traits\CognitoMFA;
 
 use Exception;
 use Ellaisys\Cognito\Exceptions\AwsCognitoException;
 use Ellaisys\Cognito\Exceptions\NoLocalUserException;
-use Ellaisys\Cognito\Exceptions\InvalidUserModelException;
+use Ellaisys\Cognito\Exceptions\InvalidTokenException;
 use Ellaisys\Cognito\Exceptions\DBConnectionException;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 use Aws\CognitoIdentityProvider\Exception\CognitoIdentityProviderException;
 
 class CognitoSessionGuard extends SessionGuard implements StatefulGuard
 {
-    use BaseCognitoGuard, CognitoMFA;
+    use BaseCognitoGuard;
 
     /**
      * Username key
@@ -132,71 +131,41 @@ class CognitoSessionGuard extends SessionGuard implements StatefulGuard
      * @return bool
      */
     public function attempt(array $credentials = [], $remember = false,
-        string $paramUsername='email', string $paramPassword='password',
-        ?CognitoAuthFlowTypes $authFlowType = CognitoAuthFlowTypes::ADMIN_USER_PASSWORD_AUTH)
+        string $paramUsername='email', ?string $paramPassword='password',
+        ?CognitoAuthFlowTypes $authFlow = CognitoAuthFlowTypes::USER_PASSWORD_AUTH)
     {
-        try {
-            $returnValue = false;
-            $user = null;
+        // Initialize return value
+        $returnValue = null;
+        $user = null;
 
+        try {
             //convert to collection
             $request = collect($credentials);
 
             //Build the payload
             $payloadCognito = $this->buildCognitoPayload($request, $paramUsername,
-                $paramPassword, $authFlowType);
+                $paramPassword, $authFlow);
 
             //Fire event for authenticating
-            $this->fireAttemptEvent($request->toArray(), $remember);
+            $this->fireAttemptEvent($credentials, $remember);
 
             //Check if the payload has valid AWS credentials
-            $responseCognito = collect($this->hasValidAWSCredentials($payloadCognito, $authFlowType));
-            if ($responseCognito && (!empty($this->claim))) {
-                //Process the claim
-                if ($user = $this->processAWSClaim()) {
-                    //Login user into the session
-                    $this->login($user, $remember);
+            $responseCognito = $this->hasValidAWSCredentials($payloadCognito, $authFlow);
 
-                    //Fire successful attempt
-                    $this->fireLoginEvent($user, true);
+            // Process the AWS Cognito response
+            $returnValue = $this->processAwsResult($responseCognito, true, $remember);
+        } catch (Exception $exception) {
+            Log::error('CognitoSessionGuard:attempt:Exception');
 
-                    $returnValue = true;
-                } //End if
-            } elseif ($responseCognito && $this->challengeName) {
-                //Handle the challenge
-                $returnValue = $this->handleAWSChallenge();
-            } else {
-                throw new AwsCognitoException('ERROR_AWS_COGNITO');
-            } //End if
-        } catch (CognitoIdentityProviderException $e) {
-            //Skip logging for client-side (4xx) errors such as invalid credentials
-            $statusCode = $e->getStatusCode();
-            if (is_null($statusCode) || $statusCode < 400 || $statusCode >= 500) {
-                Log::error('CognitoSessionGuard:attempt:CognitoIdentityProviderException:'.$e->getAwsErrorCode());
-            } //End if
-
-            //Handle the exception
-            $returnValue = $this->handleCognitoException($e);
-        } catch (NoLocalUserException | AwsCognitoException | Exception $e) {
-            $exceptionClass = basename(str_replace('\\', DIRECTORY_SEPARATOR, get_class($e)));
-
-            //Skip logging for client-side (4xx) Cognito errors such as invalid credentials
-            $statusCode = ($e instanceof AwsCognitoException) ? $e->getStatusCode() : null;
-            if (is_null($statusCode) || $statusCode < 400 || $statusCode >= 500) {
-                Log::error('CognitoSessionGuard:attempt:'.$exceptionClass);
-            } //End if
+            // Fire failed attempt
+            $this->fireFailedEvent($user, $credentials);
 
             //Find SQL Exception
-            if (strpos($e->getMessage(), 'SQLSTATE') !== false) {
+            if (strpos($exception->getMessage(), 'SQLSTATE') !== false) {
                 throw new DBConnectionException();
             } //End if
 
-            //Fire failed attempt
-            if (!$returnValue) {
-                $this->fireFailedEvent($user, $request->toArray());
-            } //End if
-
-            throw $e;
+            throw $exception;
         } //Try-catch ends
         
         return $returnValue;
@@ -222,19 +191,17 @@ class CognitoSessionGuard extends SessionGuard implements StatefulGuard
             //Set Token
             $this->setToken();
 
-            //Get Session and store details. Regenerate the session id (to keep
-            //session-fixation protection) without flushing the session, so that
-            //other guards sharing this session are not logged out on sign-in.
+            /*
+             * Note: We do not flush the session here, because other guards may be
+             * sharing this session. Instead, we just regenerate the session id
+             * (to keep session-fixation protection) without flushing the session.
+             */
             $session = $this->getSession();
             $session->migrate(true);
             $session->put(
                 ClaimSession::SESSION_KEY,
                 json_decode(json_encode($this->claim), true)
             );
-
-            //Fire successful attempt
-            $this->fireValidatedEvent($user);
-            $this->fireAuthenticatedEvent($user);
 
             return $user;
         } else {
@@ -245,84 +212,21 @@ class CognitoSessionGuard extends SessionGuard implements StatefulGuard
     /**
      * Handle the AWS Challenge
      *
-     * @return mixed
+     * @return array
      */
-    private function handleAWSChallenge() {
-        $returnValue = null;
+    private function handleAWSChallenge(): array
+    {
+        //Invalidate the session
+        $session = $this->getSession();
+    
+        /**
+         * Note: We do not flush the session here, because other guards may be
+         * sharing this session. Instead, we just regenerate the session id
+         * (to keep session-fixation protection) without flushing the session.
+         */
+        $session->migrate(true);
 
-        $challengeType = CognitoChallengeTypes::from($this->challengeName);
-        switch ($challengeType) {
-            case CognitoChallengeTypes::SOFTWARE_TOKEN_MFA:
-            case CognitoChallengeTypes::SMS_MFA:
-                //Get Session and store details. Regenerate the session id without
-                //flushing the session (see processAWSClaim), so kicking off an MFA
-                //challenge does not log out other guards sharing this session.
-                $session = $this->getSession();
-                $session->migrate(true);
-                $session->put($this->challengeData['session_token'], json_decode(json_encode($this->challengeData), true));
-
-                $returnValue = redirect(route(config('cognito.force_mfa_code_route_name'), [
-                    'session_token' => $this->challengeData['session_token'],
-                    'status' => $this->challengeData['status'],
-                ]))
-                    ->with('success', true)
-                    ->with('force', true)
-                    ->with('messaage', $this->challengeName);
-                break;
-
-            case CognitoChallengeTypes::NEW_PASSWORD_REQUIRED:
-            case CognitoChallengeTypes::RESET_REQUIRED:
-                if (config('cognito.force_password_change_web', false)) {
-                    $returnValue =  redirect(route(config('cognito.force_redirect_route_name'), [
-                        'challenge_name' => $this->challengeName,
-                        'session_token' => $this->challengeData['session_token'],
-                        'status' => $this->challengeData['status'],
-                        'email' => $this->challengeData['username'],
-                    ]))
-                        ->with('success', true)
-                        ->with('force', true)
-                        ->with('messaage', $this->challengeName);
-                } //End if
-                break;
-            
-            default:
-                //Do nothing
-                break;
-        } //End switch
-
-        return $returnValue;
-    } //Funtion ends
-
-    /**
-     * Handle the AWS Cognito Exception
-     *
-     * @param CognitoIdentityProviderException $e
-     * @return mixed
-     */
-    private function handleCognitoException(CognitoIdentityProviderException $e) {
-        if ($e instanceof CognitoIdentityProviderException) {
-            //Set proper route
-            if (!empty($e->getAwsErrorCode())) {
-                switch ($e->getAwsErrorCode()) {
-                    case 'PasswordResetRequiredException':
-                        return redirect(route('cognito.form.password.reset.password.code'))
-                            ->with('success', false)
-                            ->with('force', true)
-                            ->with('messaage', $e->getAwsErrorMessage())
-                            ->with('aws_error_code', $e->getAwsErrorCode())
-                            ->with('aws_error_message', $e->getAwsErrorMessage());
-                        break;
-                    
-                    default:
-                        throw $e;
-                        break;
-                } //End switch
-            } //End if
-
-            return $e->getAwsErrorCode();
-        } else {
-            return $e->getAwsErrorCode();
-        } //End if
+        return $this->challengeData;
     } //Function ends
 
     /**
@@ -347,45 +251,46 @@ class CognitoSessionGuard extends SessionGuard implements StatefulGuard
      */
     public function invalidate($forceForever = false)
     {
-        //Return Value
+        //Initialize return value
         $returnValue = null;
 
         try {
             //Get authentication token from session
             $session = $this->getSession();
 
+            //Call the parents logout method
+            parent::logout();
+
             //Get the claim from session
-            $claim = $session->has(ClaimSession::SESSION_KEY)?$session->get(ClaimSession::SESSION_KEY):null;
-            if (empty($claim)) { $this->forgetCognitoSession($session); throw new HttpException(400, 'EXCEPTION_INVALID_CLAIM'); }
+            $claim = $session->has(ClaimSession::SESSION_KEY) ? $session->get(ClaimSession::SESSION_KEY) : null;
+            if (empty($claim)) {
+                $this->forgetCognitoSession($session);
+                throw new InvalidTokenException('EXCEPTION_INVALID_CLAIM');
+            } //End if
 
-            $accessToken = (!empty($claim))?$claim['token']:null;
-            if (empty($accessToken)) { throw new HttpException(400, 'EXCEPTION_INVALID_TOKEN'); }
+            //Get the access token from the claim
+            $accessToken = $claim['token'] ?? null;
+            if (empty($accessToken)) {
+                $session->invalidate();
+                throw new InvalidTokenException('EXCEPTION_INVALID_TOKEN');
+            } //End if
 
-            //Check if the token is empty
-            if (!empty($accessToken)) {
-                //Revoke the token from AWS Cognito
-                if ($this->client->signOut($accessToken)) {
+            //Revoke the token from AWS Cognito
+            if ($this->client->signOut($accessToken)) {
 
-                    //Global logout and invalidate the Refresh Token
-                    if ($forceForever) {
-                        //Get claim data
-                        $dataClaim = (!empty($claim))?$claim['data']:null;
-                        if ($dataClaim) {
-                            //Retrive the Refresh Token from the claim
-                            $refreshToken = $dataClaim['RefreshToken'];
+                //Global logout and invalidate the Refresh Token
+                if ($forceForever) {
+                    //Get claim data
+                    $dataClaim = (!empty($claim))?$claim['data']:null;
+                    if ($dataClaim) {
+                        //Retrive the Refresh Token from the claim
+                        $refreshToken = $dataClaim['RefreshToken'];
 
-                            //Invalidate the Refresh Token
-                            $this->client->revokeToken($refreshToken);
-                        } //End if
+                        //Invalidate the Refresh Token
+                        $this->client->revokeToken($refreshToken);
                     } //End if
-
-                    //Remove the token from application storage
-                    $returnValue = $this->forgetCognitoSession($session);
-                } else {
-                    //Remove the token from application storage
-                    $returnValue = $this->forgetCognitoSession($session);
                 } //End if
-            } else {
+
                 //Remove the token from application storage
                 $returnValue = $this->forgetCognitoSession($session);
             } //End if
@@ -426,33 +331,96 @@ class CognitoSessionGuard extends SessionGuard implements StatefulGuard
      *
      * @throws
      *
-     * @return bool
+     * @return mixed
      */
-    public function attemptChallengeAuth(array $challenge, bool $remember=false) {
-        $returnValue = false;
+    public function attemptChallengeAuth(array $challenge, bool $remember=false): mixed
+    {
+        // Initialize variables
+        $returnValue = null;
+
         try {
             //Login with Challenge
-            $responseCognito = $this->attemptBaseChallenge($challenge, $remember);
-            if ($responseCognito && (!empty($this->claim))) {
+            $responseCognito = $this->attemptBaseChallenge($challenge);
+
+            // Process the AWS Cognito response
+            $returnValue = $this->processAwsResult($responseCognito, true, $remember);
+        } catch(Exception $e) {
+            Log::error('CognitoSessionGuard:attemptChallengeAuth:Exception');
+            throw $e;
+        } //Try-catch ends
+
+        return $returnValue;
+    } //Function ends
+
+    /**
+     * Refresh the token using the provided refresh token and username.
+     * @param  string  $refreshToken
+     * @param  string  $username
+     * @param string|null  $deviceKey
+     * @param array|null  $clientMetadata
+     *
+     * @throws
+     *
+     * @return mixed
+     */
+    public function refreshToken(string $refreshToken, string $username,
+        ?string $deviceKey = null, ?array $clientMetadata = null): mixed
+    {
+        $returnValue = null;
+        try {
+            // Attempt to refresh the token using AWS Cognito
+            $responseCognito = $this->attemptRefreshToken($refreshToken, $username, $deviceKey, $clientMetadata);
+
+            // Process the AWS Cognito response
+            $returnValue = $this->processAwsResult($responseCognito, false, false);
+        } catch(Exception $exception) {
+            Log::error('CognitoSessionGuard:refreshToken:Exception');
+            throw $exception;
+        } //Try-catch ends
+
+        return $returnValue;
+    } //Function ends
+
+    /**
+     * Process the AWS Cognito response and return the appropriate result.
+     * @param AwsResult  $awsResult
+     * @param bool  $raiseEvent
+     *
+     * @throws
+     *
+     * @return mixed
+     */
+    private function processAwsResult(AwsResult $awsResult,
+        bool $raiseEvent = true, bool $remember=false): mixed
+    {
+        // Initialize variables
+        $returnValue = null;
+
+        try {
+            if ($awsResult && $this->claim) {
                 //Process the claim
                 if ($user = $this->processAWSClaim()) {
                     //Login user into the session
                     $this->login($user, $remember);
 
-                    //Fire successful attempt
-                    $this->fireLoginEvent($user, true);
+                    if ($raiseEvent) {
+                        //Fire events for validated and authenticated
+                        $this->fireValidatedEvent($user);
+                        $this->fireAuthenticatedEvent($user);
+                        $this->fireLoginEvent($user, $remember);
+                    } //End if
 
-                    $returnValue = true;
+                    $returnValue = $this->claim;
                 } //End if
-            } elseif ($responseCognito && $this->challengeName) {
+            } elseif ($awsResult && $this->challengeName) {
                 //Handle the challenge
                 $returnValue = $this->handleAWSChallenge();
             } else {
-                throw new HttpException(400, 'ERROR_AWS_COGNITO');
+                throw new AwsCognitoException(AwsCognitoException::COGNITO_AUTH_USER_UNAUTHORIZED);
             } //End if
-        } catch(Exception $e) {
-            Log::error('CognitoSessionGuard:attemptChallengeAuth:Exception');
-            throw $e;
+        } catch(Exception $exception) {
+            Log::error('CognitoSessionGuard:processAwsResult:Exception');
+            throw $exception;
         } //Try-catch ends
 
         return $returnValue;

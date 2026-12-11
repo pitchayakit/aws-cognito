@@ -11,56 +11,69 @@
     </a>
     @endif
 
+    @if (config('cognito.mfa_setup')!='OFF')
+        <div class="dropdown-divider"></div>
+
+        <button type="button" class="dropdown-item" disabled
+            data-role="mfa" data-action="activate">
+            {{ __('cognito::messages.mfa.activate') }}
+        </button>
+
+        <button type="button" class="dropdown-item" disabled
+            data-role="mfa" data-action="deactivate">
+            {{ __('cognito::messages.mfa.deactivate') }}
+        </button>
+
+        <div class="dropdown-divider"></div>
+
+        <button type="button" class="dropdown-item" disabled
+            data-role="mfa" data-action="enable"
+            data-userkey="{{ base64_encode(Auth::user()->email) }}">
+            {{ __('cognito::messages.mfa.enable') }}
+        </button>
+
+        <button type="button" class="dropdown-item" disabled
+            data-role="mfa" data-action="disable"
+            data-userkey="{{ base64_encode(Auth::user()->email) }}">
+            {{ __('cognito::messages.mfa.disable') }}
+        </button>
+    @endif
+
+    @if (config('cognito.allow_passkeys'))
+        <div class="dropdown-divider"></div>
+
+        @php
+            $passkeyEnabled = (Auth::user() && isset(Auth::user()->is_webauthn_enabled)) ? Auth::user()->is_webauthn_enabled : false;
+        @endphp
+
+        @if (Route::has('cognito.action.user.passkey.delete') && $passkeyEnabled)
+        <button type="button" class="dropdown-item"
+            data-role="passkey-webauthn" data-action="delete"
+            data-userkey="{{ base64_encode(Auth::user()->email) }}">
+            {{ __('cognito::messages.passkey.delete') }}
+        </button>
+        @endif
+    @endif
+
+    @if (config('cognito.user_pool_device_enabled'))
+        <div class="dropdown-divider"></div>
+
+        @if (Route::has('cognito.action.user.device.create'))
+        <button class="dropdown-item"
+            data-role="device-auth" data-action="register">
+            {{ __('cognito::messages.device.register') }}
+        </button>
+        @endif
+
+        @if (Route::has('cognito.action.user.device.delete'))
+        <button class="dropdown-item"
+            data-role="device-auth" data-action="delete">
+            {{ __('cognito::messages.device.unregister') }}
+        </button>
+        @endif
+    @endif
+
     <div class="dropdown-divider"></div>
-
-    @php
-        $mfaEnabled = config('cognito.mfa_setup')=='MFA_NONE' ? false : true;
-    @endphp
-
-    @if (Route::has('cognito.form.user.mfa.activate') && $mfaEnabled)
-    <a class="dropdown-item" href="{{ route('cognito.form.user.mfa.activate') }}">
-        {{ __('Activate MFA') }}
-    </a>
-    @endif
-
-    @if (Route::has('cognito.action.user.mfa.deactivate') && $mfaEnabled)
-    <a class="dropdown-item" href="{{ route('cognito.action.user.mfa.deactivate') }}">
-        {{ __('Deactivate MFA') }}
-    </a>
-    @endif
-
-    <div class="dropdown-divider"></div>
-
-    @if (Route::has('cognito.action.mfa.enable') && $mfaEnabled)
-    <a class="dropdown-item" href="{{ route('cognito.action.mfa.enable') }}">
-        {{ __('Enable MFA') }}
-    </a>
-    @endif
-
-    @if (Route::has('cognito.action.mfa.disable') && $mfaEnabled)
-    <a class="dropdown-item" href="{{ route('cognito.action.mfa.disable') }}">
-        {{ __('Disable MFA') }}
-    </a>
-    @endif
-
-    <div class="dropdown-divider"></div>
-
-    @php
-        $passkeyEnabled = (Auth::user() && isset(Auth::user()->is_webauthn_enabled)) ? Auth::user()->is_webauthn_enabled : false;
-    @endphp
-
-    @if (Route::has('cognito.action.user.passkey.delete') && config('cognito.allow_passkeys') && $passkeyEnabled)
-    <button class="dropdown-item"
-        onclick="event.preventDefault();
-        frmAction=document.getElementById('form-action');
-        frmAction.action='{{ route('cognito.action.user.passkey.delete') }}';
-        frmAction.method='DELETE';
-        frmAction.submit();">
-        {{ __('Delete Passkey') }}
-    </button>
-
-    <div class="dropdown-divider"></div>
-    @endif
 
     @if (Route::has('cognito.logout'))
     <button class="dropdown-item"
@@ -68,7 +81,7 @@
         frmAction=document.getElementById('form-action');
         frmAction.action='{{ route('cognito.logout') }}';
         frmAction.submit();">
-        {{ __('Logout') }}
+        {{ __('cognito::messages.auth.nav_label_logout') }}
     </button>
     @endif
 
@@ -78,7 +91,7 @@
         frmAction=document.getElementById('form-action');
         frmAction.action='{{ route('cognito.logout_forced') }}';
         frmAction.submit();">
-        {{ __('Logout (Forced)') }}
+        {{ __('cognito::messages.auth.nav_label_logout_forced') }}
     </button>
     @endif
 

@@ -11,6 +11,11 @@
 
 namespace Ellaisys\Cognito;
 
+use Config;
+use Carbon\Carbon;
+
+use Aws\Result as AwsResult;
+
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Lang;
 use Illuminate\Support\Facades\Password;
@@ -22,7 +27,6 @@ use Ellaisys\Cognito\Traits\AwsCognitoClientHelper;
 use Ellaisys\Cognito\Traits\AwsCognitoClientAction;
 use Ellaisys\Cognito\Traits\AwsCognitoClientMFAAction;
 use Ellaisys\Cognito\Traits\AwsCognitoClientAdminAction;
-use Ellaisys\Cognito\Traits\AwsCognitoClientPasskeyAction;
 
 use Exception;
 use Ellaisys\Cognito\Exceptions\NoTokenException;
@@ -40,7 +44,6 @@ class AwsCognitoClient
     use AwsCognitoClientAction;
     use AwsCognitoClientMFAAction;
     use AwsCognitoClientAdminAction;
-    use AwsCognitoClientPasskeyAction;
 
     /**
      * Constant representing the password reset required exception.
@@ -69,7 +72,7 @@ class AwsCognitoClient
      * @var string
      */
     const INVALID_PASSWORD = 'InvalidPasswordException';
-
+    
     /**
      * Constant representing the code mismatch exception.
      *
@@ -122,14 +125,14 @@ class AwsCognitoClient
      * @param string $clientId
      * @param string $clientSecret
      * @param string $poolId
-     * @param bool boolClientSecret
+     * @param bool $boolClientSecret
      */
     public function __construct(
         CognitoIdentityProviderClient $client,
-        $clientId,
-        $clientSecret,
-        $poolId,
-        $boolClientSecret
+        ?string $clientId,
+        ?string $clientSecret,
+        ?string $poolId,
+        bool $boolClientSecret
     )
     {
         $this->client = $client;
@@ -149,25 +152,38 @@ class AwsCognitoClient
 
     /**
      * Checks if credentials of a user are valid.
-     *
      * @see http://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_AdminInitiateAuth.html
+     *
+     * @param CognitoAuthFlowTypes $authFlow
      * @param string $username
      * @param string $password
-     * @return \Aws\Result|bool
+     * @param string|null $deviceKey
+     * @param string|null $challenge
+     * @param array|null $clientMetadata
+     * @return \Aws\Result
+     * @throws \AwsCognitoException
      */
     public function authenticate(CognitoAuthFlowTypes $authFlow,
-        string $username, ?string $password)
+        string $username, ?string $password, ?string $deviceKey = null,
+        ?string $challenge = null, ?array $clientMetadata = null): AwsResult
     {
         try {
-            //Build payload
-            $payload = [
-                'AuthFlow' => $authFlow->value,
-                'ClientId' => $this->clientId,
-                'UserPoolId' => $this->poolId,
-            ];
+            //Initialize variables
+            $payload = [];
+            $isAdminAuthFlow = in_array($authFlow, [
+                CognitoAuthFlowTypes::ADMIN_NO_SRP_AUTH,
+                CognitoAuthFlowTypes::ADMIN_USER_PASSWORD_AUTH
+            ]);
 
             //Set Auth Parameters based on the Auth Flow
             switch ($authFlow) {
+                case CognitoAuthFlowTypes::USER_AUTH:
+                    $payload['AuthParameters'] = [
+                        'USERNAME' => $username,
+                        'PREFERRED_CHALLENGE' => $challenge
+                    ];
+                    break;
+
                 case CognitoAuthFlowTypes::USER_SRP_AUTH:
                     $payload['AuthParameters'] = [
                         'USERNAME' => $username,
@@ -181,6 +197,7 @@ class AwsCognitoClient
                     ];
                     break;
 
+                case CognitoAuthFlowTypes::USER_PASSWORD_AUTH:
                 case CognitoAuthFlowTypes::ADMIN_USER_PASSWORD_AUTH:
                 case CognitoAuthFlowTypes::ADMIN_NO_SRP_AUTH:
                 default:
@@ -191,18 +208,31 @@ class AwsCognitoClient
                     break;
             } //End switch
 
-            //Add Secret Hash in case of Client Secret being configured
-            $payload = $this->cognitoSecretHash($username, $payload);
-
-            $response = $this->client->adminInitiateAuth($payload);
-        } catch (CognitoIdentityProviderException $exception) {
-            //Skip logging for client-side (4xx) errors such as invalid credentials
-            $statusCode = $exception->getStatusCode();
-            if (is_null($statusCode) || $statusCode < 400 || $statusCode >= 500) {
-                Log::error('AwsCognitoClient:authenticate:CognitoIdentityProviderException');
+            /**
+             * @see https://docs.aws.amazon.com/cognito/latest/developerguide/amazon-cognito-user-pools-device-tracking.html#user-pools-remembered-devices-signing-in-with-a-device
+             * Add DEVICE_KEY in the AuthParameters for authentication if device
+             * tracking is enabled and device key is provided. This will help in
+             * tracking the device and also trigger MFA if device is not remembered.
+             */
+            if ($deviceKey !== null) {
+                $payload['AuthParameters']['DEVICE_KEY'] = $deviceKey;
             } //End if
 
-            throw AwsCognitoException::create($exception);
+            // Call appropriate method based on the auth flow type
+            if ($isAdminAuthFlow) {
+                $response = $this->adminInitiateAuth(
+                    $authFlow, $payload,
+                    $username, $clientMetadata
+                );
+            } else {
+                $response = $this->initiateAuth(
+                    $authFlow, $payload,
+                    $username, $clientMetadata
+                );
+            } //End if
+        } catch (Exception $exception) {
+            Log::error('AwsCognitoClient:authenticate:Exception');
+            throw $exception;
         } //Try-catch ends
 
         return $response;
@@ -221,7 +251,7 @@ class AwsCognitoClient
      * @return \Aws\Result
      */
     public function register(string $username, string $password, array $attributes = [],
-        ?array $clientMetadata = null, ?string $groupname = null)
+        ?array $clientMetadata = null, ?string $groupname = null): AwsResult
     {
         try {
             //Build payload
@@ -247,6 +277,7 @@ class AwsCognitoClient
                 $this->adminAddUserToGroup($username, $groupname);
             } //End if
         } catch (CognitoIdentityProviderException $exception) {
+            Log::error('AwsCognitoClient:register:CognitoIdentityProviderException');
             throw AwsCognitoException::create($exception);
         } //Try-catch ends
 
@@ -260,29 +291,36 @@ class AwsCognitoClient
      * @param string $username
      * @param array $clientMetadata (optional)
      * @return string
+     * @throws \AwsCognitoException
      */
-    public function sendResetLink(string $username, ?array $clientMetadata = null)
+    final public function sendResetLink(string $username,
+        ?array $clientMetadata = null): string
     {
         try {
             //Build payload
             $payload = [
                 'ClientId' => $this->clientId,
-                'ClientMetadata' => $this->buildClientMetadata([
-                    'username' => $username
-                ], $clientMetadata),
                 'Username' => $username,
             ];
+
+            //Set Client Metadata
+            if (!empty($clientMetadata)) {
+                $payload['ClientMetadata'] = $this->buildClientMetadata([
+                    'username' => $username
+                ], $clientMetadata);
+            } //End if
 
             //Add Secret Hash in case of Client Secret being configured
             $payload = $this->cognitoSecretHash($username, $payload);
 
             $this->client->forgotPassword($payload);
-        } catch (CognitoIdentityProviderException $e) {
-            if ($e->getAwsErrorCode() === self::USER_NOT_FOUND) {
+        } catch (CognitoIdentityProviderException $exception) {
+            Log::error('AwsCognitoClient:sendResetLink:CognitoIdentityProviderException');
+            if ($exception->getAwsErrorCode() === self::USER_NOT_FOUND) {
                 return Password::INVALID_USER;
             } //End if
 
-            throw $e;
+            throw AwsCognitoException::create($exception);
         } //Try-catch ends
 
         return Password::RESET_LINK_SENT;
@@ -291,14 +329,18 @@ class AwsCognitoClient
     /**
      * Allow users new password based on reset code, this is primarily part of
      * the reset password workflow.
-     * https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_ConfirmForgotPassword.html
+     * @see https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_ConfirmForgotPassword.html
      *
      * @param string $code
      * @param string $username
      * @param string $password
+     * @param array|null $clientMetadata (optional)
      * @return string
+     * @throws \AwsCognitoException
      */
-    public function resetPassword(string $code, string $username, string $password)
+    final public function resetPassword(string $code,
+        string $username, string $password,
+        ?array $clientMetadata = null): string
     {
         try {
             //Initialize variables
@@ -315,21 +357,15 @@ class AwsCognitoClient
             //Add Secret Hash in case of Client Secret being configured
             $payload = $this->cognitoSecretHash($username, $payload);
 
+            //Set Client Metadata
+            if (!empty($clientMetadata)) {
+                $payload['ClientMetadata'] = $this->buildClientMetadata([], $clientMetadata);
+            } //End if
+
             $this->client->confirmForgotPassword($payload);
-        } catch (CognitoIdentityProviderException $e) {
-            if ($e->getAwsErrorCode() === self::USER_NOT_FOUND) {
-                $returnValue = Password::INVALID_USER;
-            } //End if
-
-            if ($e->getAwsErrorCode() === self::INVALID_PASSWORD) {
-                $returnValue = Lang::has('passwords.password') ? 'passwords.password' : $e->getAwsErrorMessage();
-            } //End if
-
-            if ($e->getAwsErrorCode() === self::CODE_MISMATCH || $e->getAwsErrorCode() === self::EXPIRED_CODE) {
-                $returnValue = Password::INVALID_TOKEN;
-            } //End if
-
-            throw $e;
+        } catch (CognitoIdentityProviderException $exception) {
+            Log::error('AwsCognitoClient:resetPassword:CognitoIdentityProviderException');
+            throw AwsCognitoException::create($exception);
         } //Try-catch ends
 
         return $returnValue;
@@ -337,141 +373,79 @@ class AwsCognitoClient
 
     /**
      * Register a user and send them an email to set their password.
-     * https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_AdminCreateUser.html
+     * @see https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_AdminCreateUser.html
      *
      * @param $username
      * @param $password (optional) (default=null)
-     * @param array $attributes
-     * @param array $clientMetadata (optional)
+     * @param array|null $attributes (optional) (default=[])
+     * @param array|null $clientMetadata (optional)
      * @param string $messageAction (optional)
-     * @return bool $groupname (optional)
+     * @param string $groupname (optional)
+     * @return \Aws\Result
+     * @throws \InvalidUserException|\AwsCognitoException
      */
-    public function inviteUser(string $username, ?string $password = null, array $attributes = [],
-        ?array $clientMetadata = null, ?string $messageAction = null,
-        ?string $groupname = null)
+    final public function inviteUser(string $username, ?string $password = null,
+        ?array $attributes = [], ?array $clientMetadata = null,
+        ?string $messageAction = null, ?string $groupname = null): AwsResult
     {
-        //Validate phone for MFA
-        if (config('cognito.mfa_setup')=="MFA_ENABLED" && empty($attributes['phone_number'])) {
-            throw new HttpException(400, 'ERROR_MFA_ENABLED_PHONE_MISSING');
-        } //End if
-        
-        //Force validate email
-        if ($attributes['email']) {
-            $attributes['email_verified'] = config('cognito.force_new_user_email_verified', false)? 'true' : 'false';
-        } //End if
-
-        //Generate payload
-        $payload = [
-            'UserPoolId' => $this->poolId,
-            'Username' => $username,
-            'UserAttributes' => $this->formatAttributes($attributes)
-        ];
-
-        //Set Client Metadata
-        if (!empty($clientMetadata)) {
-            $payload['ClientMetadata'] = $this->buildClientMetadata([], $clientMetadata);
-        } //End if
-
-        //Set Temporary password
-        if (!empty($password)) {
-            $payload['TemporaryPassword'] = $password;
-        } //End if
-
-        //Set Message Action
-        if (!empty($messageAction) && in_array($messageAction, ['RESEND', 'SUPPRESS'])) {
-            $payload['MessageAction'] = $messageAction;
-        } //End If
-
-        //Set Delivery Mediums
-        if (config('cognito.add_user_delivery_mediums')!="NONE") {
-            if (config('cognito.add_user_delivery_mediums')=="BOTH") {
-                $payload['DesiredDeliveryMediums'] = ['EMAIL', 'SMS'];
-            } else {
-                $defaultDeliveryMedium = config('cognito.add_user_delivery_mediums', "EMAIL");
-                $payload['DesiredDeliveryMediums'] = [ $defaultDeliveryMedium ];
-            } //End if
-        } //End if
-        
-        if (config('cognito.mfa_setup')=="MFA_ENABLED") {
-            $defaultDeliveryMedium = 'SMS';
-            $payload['DesiredDeliveryMediums'] = [ $defaultDeliveryMedium ];
-        } //End if
-
         try {
+            // Generate payload
+            $payload = [
+                'UserPoolId' => $this->poolId,
+                'Username' => $username
+            ];
+
+            // Add attributes to payload
+            $payload = $this->buildInviteUserPayload(
+                    $payload, $password, $attributes,
+                    $clientMetadata, $messageAction
+                );
+
+            // Create the user in Cognito
             $response = $this->client->adminCreateUser($payload);
 
-            //Add user to the group
+            // Add user to the group
             if (!empty($groupname)) {
                 $this->adminAddUserToGroup($username, $groupname);
             } //End if
-        } catch (CognitoIdentityProviderException $e) {
-            if ($e->getAwsErrorCode() === self::USERNAME_EXISTS) {
-                throw new InvalidUserException(AwsCognitoException::COGNITO_AUTH_USERNAME_EXITS, $e);
+        } catch (CognitoIdentityProviderException $exception) {
+            Log::error('AwsCognitoClient:inviteUser:CognitoIdentityProviderException');
+            if ($exception->getAwsErrorCode() === self::USERNAME_EXISTS) {
+                throw new InvalidUserException(
+                    AwsCognitoException::COGNITO_AUTH_USERNAME_EXISTS,
+                    $exception
+                );
             } //End if
 
-            throw AwsCognitoException::create($e);
+            throw AwsCognitoException::create($exception);
         } //Try-catch ends
 
         return $response;
     } //Function ends
 
     /**
-     * Set a new password for a user that has been flagged as needing a password change.
-     *
-     * @param string $username
-     * @param string $password
-     * @param string $session
-     *
-     * @return bool
-     */
-    public function confirmPassword($username, $password, $session)
-    {
-        try {
-            $this->adminRespondToAuthChallenge(
-                CognitoChallengeTypes::NEW_PASSWORD_REQUIRED,
-                $session, $password, $username
-            );
-        } catch (CognitoIdentityProviderException $e) {
-            if ($e->getAwsErrorCode() === self::CODE_MISMATCH || $e->getAwsErrorCode() === self::EXPIRED_CODE) {
-                return Password::INVALID_TOKEN;
-            } //End if
-
-            throw $e;
-        } //Try-catch ends
-
-        return Password::PASSWORD_RESET;
-    } //Function ends
-
-    /**
      * Changes the password for a specified user in a user pool.
-     *
      * @see https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_ChangePassword.html
      *
      * @param string $accessToken
      * @param string $passwordOld
      * @param string $passwordNew
-     * @return bool
+     * @return \Aws\Result
+     * @throws \AwsCognitoException
      */
-    public function changePassword(string $accessToken, string $passwordOld, string $passwordNew)
+    final public function changePassword(string $accessToken,
+        string $passwordOld, string $passwordNew): AwsResult
     {
         try {
-            $this->client->changePassword([
+            return $this->client->changePassword([
                 'AccessToken' => $accessToken,
                 'PreviousPassword' => $passwordOld,
                 'ProposedPassword' => $passwordNew
             ]);
-        } catch (CognitoIdentityProviderException $e) {
-            if ($e->getAwsErrorCode() === self::USER_NOT_FOUND) {
-                return Password::INVALID_USER;
-            } //End if
-
-            if ($e->getAwsErrorCode() === self::INVALID_PASSWORD) {
-                return Lang::has('passwords.password') ? 'passwords.password' : $e->getAwsErrorMessage();
-            } //End if
-
-            throw $e;
+        } catch (CognitoIdentityProviderException $exception) {
+            Log::error('AwsCognitoClient:changePassword:CognitoIdentityProviderException');
+            throw AwsCognitoException::create($exception);
         } //Try-catch ends
-        return true;
     } //Function ends
 
     /**
@@ -481,17 +455,14 @@ class AwsCognitoClient
      *
      * @param string $username
      * @param string $confirmationCode
-     * @param array|null $clientMetadata
-     * @return mixed
-     * @throws Exception
+     * @param array|null $clientMetadata (optional)
+     * @return \Aws\Result
+     * @throws \AwsCognitoException
      */
-    public function confirmUserSignUp(string $username, string $confirmationCode,
-        ?array $clientMetadata = null): mixed
+    final public function confirmSignUp(string $username, string $confirmationCode,
+        ?array $clientMetadata = null): AwsResult
     {
         try {
-            //Initialize variables
-            $returnValue = null;
-
             //Generate payload
             $payload = [
                 'ClientId' => $this->clientId,
@@ -508,12 +479,11 @@ class AwsCognitoClient
                 $payload['ClientMetadata'] = $this->buildClientMetadata([], $clientMetadata);
             } //End if
 
-            $returnValue = $this->client->confirmSignUp($payload);
-        } catch (CognitoIdentityProviderException $e) {
-            throw AwsCognitoException::create($e);
+            return $this->client->confirmSignUp($payload);
+        } catch (CognitoIdentityProviderException $exception) {
+            Log::error('AwsCognitoClient:confirmSignUp:CognitoIdentityProviderException');
+            throw AwsCognitoException::create($exception);
         } //Try-catch ends
-
-        return $returnValue;
     } //Function ends
 
     /**
@@ -521,16 +491,14 @@ class AwsCognitoClient
      * @see https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_ResendConfirmationCode.html
      *
      * @param string $username
-     * @param array|null $clientMetadata
-     * @return mixed
-     * @throws Exception
+     * @param array|null $clientMetadata (optional)
+     * @return \Aws\Result
+     * @throws \AwsCognitoException
      */
-    public function resendConfirmationCode(string $username, ?array $clientMetadata = null): mixed
+    final public function resendConfirmationCode(string $username,
+        ?array $clientMetadata = null): AwsResult
     {
         try {
-            //Initialize variables
-            $returnValue = null;
-
             //Generate payload
             $payload = [
                 'ClientId' => $this->clientId,
@@ -546,91 +514,30 @@ class AwsCognitoClient
             } //End if
 
             //Execute the payload
-            $returnValue = $this->client->resendConfirmationCode($payload);
+            return $this->client->resendConfirmationCode($payload);
         } catch (CognitoIdentityProviderException $exception) {
             Log::error('AwsCognitoClient:resendConfirmationCode:CognitoIdentityProviderException');
             throw AwsCognitoException::create($exception);
         } //Try-catch ends
-
-        return $returnValue;
-    } //Function ends
-
-    /**
-     * Set a users attributes.
-     * http://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_AdminUpdateUserAttributes.html.
-     *
-     * @param string $username
-     * @param array $attributes
-     * @return bool
-     */
-    public function setUserAttributes(string $username, array $attributes): bool
-    {
-        try {
-
-            //Build payload
-            $payload = [
-                'Username' => $username,
-                'UserPoolId' => $this->poolId,
-                'UserAttributes' => $this->formatAttributes($attributes),
-            ];
-
-            //Execute the payload
-            $this->client->AdminUpdateUserAttributes($payload);
-        } catch (CognitoIdentityProviderException $exception) {
-            Log::error('AwsCognitoClient:setUserAttributes:CognitoIdentityProviderException');
-            throw AwsCognitoException::create($exception);
-        } //End try
-
-        return true;
-    } //Function ends
-
-    /**
-     * Format attributes in Name/Value array.
-     *
-     * @param array $attributes
-     * @return array
-     */
-    protected function formatAttributes(array $attributes)
-    {
-        $userAttributes = [];
-
-        foreach ($attributes as $key => $value) {
-            $userAttributes[] = [
-                'Name' => $key,
-                'Value' => $value,
-            ];
-        } //Loop ends
-
-        return $userAttributes;
-    } //Function ends
-
-    /**
-     * Build Client Metadata to be forwarded to Cognito.
-     *
-     * @param array $attributes
-     * @return array $clientMetadata (optional)
-     */
-    protected function buildClientMetadata(array $attributes, ?array $clientMetadata = null)
-    {
-        if (!empty($clientMetadata)) {
-            $userAttributes = array_merge($attributes, $clientMetadata);
-        } else {
-            $userAttributes = $attributes;
-        } //End if
-
-        return $userAttributes;
     } //Function ends
     
     /**
      * Generate a new token using refresh token.
-     *
      * @see https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_InitiateAuth.html
-     * @param string $username
+     *
      * @param string $refreshToken
-     * @return \Aws\Result|bool
+     * @param string $username
+     * @param string|null $deviceKey (optional)
+     * @param array|null $clientMetadata (optional)
+     * @return \Aws\Result
+     * @throws \AwsCognitoException
      */
-    public function refreshToken(string $username, string $refreshToken)
+    final public function refreshToken(string $refreshToken, string $username,
+        ?string $deviceKey = null, ?array $clientMetadata = null): AwsResult
     {
+        // Initiaze variables
+        $response = null;
+    
         try {
             //Build payload
             $payload = [
@@ -638,6 +545,15 @@ class AwsCognitoClient
                     'REFRESH_TOKEN' => $refreshToken,
                 ]
             ];
+
+            if ($deviceKey !== null) {
+                $payload['AuthParameters']['DEVICE_KEY'] = $deviceKey;
+            } //End if
+
+            //Set Client Metadata
+            if (!empty($clientMetadata)) {
+                $payload['ClientMetadata'] = $this->buildClientMetadata([], $clientMetadata);
+            } //End if
 
             // Call initiateAuth with REFRESH_TOKEN_AUTH flow to get new tokens
             $response = $this->initiateAuth(
@@ -653,9 +569,9 @@ class AwsCognitoClient
             } else {
                 throw new NoTokenException();
             } //End if
-        } catch (Exception $e) {
+        } catch (Exception $exception) {
             Log::error('AwsCognitoClient:refreshToken:Exception');
-            throw $e;
+            throw $exception;
         } //Try-catch ends
 
         return $response;
@@ -667,47 +583,45 @@ class AwsCognitoClient
      * @see https://docs.aws.amazon.com/aws-sdk-php/v3/api/api-cognito-idp-2016-04-18.html#revoketoken
      *
      * @param string $refreshToken
-     * @return bool
+     * @return \Aws\Result
+     * @throws \AwsCognitoException
      */
-    public function revokeToken(string $refreshToken)
+    final public function revokeToken(string $refreshToken): AwsResult
     {
         try {
-            $this->client->revokeToken([
+            return $this->client->revokeToken([
                 'ClientId'      => $this->clientId,
                 'ClientSecret'  => $this->clientSecret,
                 'Token'         => $refreshToken
             ]);
-        } catch (Exception $e) {
-            Log::error('CognitoIdentityProvider:revokeToken:Exception');
-            throw $e;
+        } catch (CognitoIdentityProviderException $exception) {
+            Log::error('AwsCognitoClient:revokeToken:CognitoIdentityProviderException');
+            throw AwsCognitoException::create($exception);
         } //Try-catch ends
-        return true;
     } //Function ends
 
     /**
      * Revoke the access-token from AWS Cognito in a user pool.
-     *
-     * @see https://docs.aws.amazon.com/aws-sdk-php/v3/api/api-cognito-idp-2016-04-18.html#globalsignout
+     * @see https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_GlobalSignOut.html
      *
      * @param string $accessToken
      * @return bool
      */
-    public function signOut(string $accessToken)
+    final public function signOut(string $accessToken): bool
     {
         try {
             $this->client->globalSignOut([
                 'AccessToken' => $accessToken
             ]);
 
-        } catch (CognitoIdentityProviderException $e) {
-            if ($e->getAwsErrorCode() === self::COGNITO_NOT_AUTHORIZED_ERROR) {
+        } catch (CognitoIdentityProviderException $exception) {
+            Log::error('AwsCognitoClient:signOut:CognitoIdentityProviderException');
+            if ($exception->getAwsErrorCode() === self::COGNITO_NOT_AUTHORIZED_ERROR) {
                 return true;
             } //End if
-
-            throw AwsCognitoException::create($e);
-        } catch (Exception $e) {
-            throw $e;
+            throw AwsCognitoException::create($exception);
         } //Try-catch ends
+
         return true;
     } //Function ends
 

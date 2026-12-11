@@ -61,7 +61,6 @@ class JsonResponseService
             ->setStatusCode($statusCode);
     } //Function end
 
-
     /**
      * @param array $resource
      * @param int $code
@@ -70,7 +69,7 @@ class JsonResponseService
      */
     public function fail($exception, array $resource = [],
         $statusCode = Response::HTTP_BAD_REQUEST,
-        string $message = null, string $errorKey = null)
+        ?string $message = null, ?string $errorKey = null)
     {
         return $this->putAdditionalMeta(
                 $resource, 'error', $exception,
@@ -79,7 +78,6 @@ class JsonResponseService
             ->response()
             ->setStatusCode($statusCode);
     } //Function end
-
 
     /**
      * @param array $resource
@@ -94,7 +92,6 @@ class JsonResponseService
             ->setStatusCode($code);
     } //Function end
 
-
     /**
      * @param $resource
      * @param $status
@@ -103,19 +100,24 @@ class JsonResponseService
      */
     private function putAdditionalMeta($resource, $status, $e = null,
         $statusCode = Response::HTTP_BAD_REQUEST,
-        string $message = null, string $errorKey = null)
+        ?string $message = null, ?string $errorKey = null)
     {
         $meta   = [
             'message'        => $message,
             'status'         => $status,
-            'error'          => null,
-            'execution_time' => number_format(microtime(true) - LARAVEL_START, 4),
+            'error'          => null
         ];
+
+        if (defined('LARAVEL_START')) {
+            $meta['execution_time'] = number_format(microtime(true) - LARAVEL_START, 4);
+        }
 
         //Add exception message
         if ((!empty($e)) && ($e instanceof Exception)) {
             $systemErrorCode = $e->getCode();
             $systemErrorMsg = $e->getMessage();
+
+            // Handle AWS Cognito exceptions to extract more user-friendly messages
             $parentError = $e->getPrevious();
             if ($parentError instanceof CognitoIdentityProviderException) {
                 $systemErrorCode = $parentError->getAwsErrorCode();
@@ -126,7 +128,8 @@ class JsonResponseService
             $meta['error'] = [
                 'code' => $statusCode,
                 'message' => $message,
-                'key' => $errorKey
+                'key' => $errorKey,
+                'meta' => $systemErrorMsg
             ];
 
             //Add system messages when in debug mode
@@ -143,21 +146,15 @@ class JsonResponseService
 
         } //End if
 
-        if (!is_array($resource)) {
-            $merged = array_merge($resource->additional ?? [], $meta);
-        } else {
-            $merged = $meta;
-        } //End if
-
         if ($resource instanceof JsonResource) {
-            return $resource->additional($merged);
+            return $resource->additional($meta);
         } //End if
 
         if (is_array($resource)) {
             return (
                 new JsonResource(
                     collect($resource)
-                ))->additional($merged);
+                ))->additional($meta);
         } //End if
 
         throw new HttpException(400, 'Resource must be an array or an instance of JsonResource');

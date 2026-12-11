@@ -45,7 +45,7 @@ class AwsCognitoJwksService
      *
      * @return void
      */
-    public function __construct(string $region, string $poolId)
+    public function __construct(?string $region, ?string $poolId)
     {
         $this->region = $region;
         $this->poolId = $poolId;
@@ -73,7 +73,7 @@ class AwsCognitoJwksService
      */
     public function downloadJwks(): string
     {
-        $url      = sprintf('https://cognito-idp.%s.amazonaws.com/%s/.well-known/jwks.json', $this->region, $this->poolId);
+        $url = sprintf('https://cognito-idp.%s.amazonaws.com/%s/.well-known/jwks.json', $this->region, $this->poolId);
         $response = Http::get($url);
         $response->throw();
 

@@ -17,7 +17,6 @@ use Ellaisys\Cognito\Providers\StorageProvider;
 
 use Exception;
 use Ellaisys\Cognito\Exceptions\AwsCognitoException;
-use Ellaisys\Cognito\Exceptions\TokenBlacklistedException;
 
 class AwsCognitoManager
 {
@@ -126,9 +125,9 @@ class AwsCognitoManager
      *
      * @return \AwsCognitoManager
      */
-    public function release(string $token, bool $forceForever = false)
+    public function release(string $token)
     {
-        $this->provider->destroy($token, $forceForever);
+        $this->provider->destroy($token);
 
         return $this;
     } //Function ends

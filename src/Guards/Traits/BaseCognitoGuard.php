@@ -158,10 +158,10 @@ trait BaseCognitoGuard
     /**
      * Validate the user credentials with AWS Cognito
      *
-     * @return mixed
+     * @return \Aws\Result
      */
     protected function hasValidAWSCredentials(Collection $credentials,
-        CognitoAuthFlowTypes $authFlowType): mixed {
+        CognitoAuthFlowTypes $authFlow): AwsResult {
         //Reset global variables
         $this->challengeName = null;
         $this->challengeData = null;
@@ -170,10 +170,25 @@ trait BaseCognitoGuard
 
         //Authenticate the user with AWS Cognito
         $result = $this->client->authenticate(
-            $authFlowType,
-            $credentials['email'], $credentials['password']
+            $authFlow,
+            $credentials['email'],
+            $credentials['password'] ?? null,
+            $credentials['device_key'] ?? null,
+            $credentials['challenge_name'] ?? null
         );
 
+        return $this->processCognitoResponse($result, $credentials);
+    } //Function ends
+
+    /**
+     * Process the AWS Cognito response for authentication and challenges.
+     * @param \Aws\Result $result
+     * @param \Illuminate\Support\Collection $data
+     *
+     * @return \Aws\Result
+     */
+    protected function processCognitoResponse(AwsResult $result, Collection $data): AwsResult
+    {
         //Check if the result is an instance of AwsResult
         if (!empty($result) && $result instanceof AwsResult) {
             //Set value into class param
@@ -182,66 +197,64 @@ trait BaseCognitoGuard
             //Check in case of any challenge
             if (isset($result['ChallengeName'])) {
                 $this->challengeName = $result['ChallengeName'];
-                $this->challengeData = $this->handleCognitoChallenge($result, $credentials);
+                $this->challengeData = $this->handleCognitoChallenge($result, $data);
             } elseif (isset($result['AuthenticationResult'])) {
                 //Create claim token
                 $this->claim = new AwsCognitoClaim($result, null);
             } else {
-                $result = null;
+                throw new AwsCognitoException(AwsCognitoException::COGNITO_AUTH_USER_UNAUTHORIZED);
             } //End if
+        } else {
+            throw new AwsCognitoException(AwsCognitoException::COGNITO_AUTH_USER_UNAUTHORIZED);
         } //End if
 
         return $result;
     } //Function ends
 
     /**
-     * handle Cognito Challenge
+     * Handle Cognito Challenge
+     * @param \Aws\Result $result
+     * @param \Illuminate\Support\Collection $credentials
+     * @return array
      */
-    protected function handleCognitoChallenge(AwsResult $result, Collection $credentials) {
+    protected function handleCognitoChallenge(AwsResult $result, Collection $credentials): array
+    {
         //Return value
         $returnValue = [];
         
         $challengeType = CognitoChallengeTypes::from($result['ChallengeName']);
         switch ($challengeType) {
-            case CognitoChallengeTypes::SOFTWARE_TOKEN_MFA:
-                $returnValue = [
-                    'status' => $result['ChallengeName'],
-                    'session_token' => $result['Session']
-                ];
-                break;
-
             case CognitoChallengeTypes::PASSWORD_VERIFIER:
+            case CognitoChallengeTypes::DEVICE_PASSWORD_VERIFIER:
                 $returnValue = [
-                    'status' => $result['ChallengeName'],
-                    'session_token' => $credentials['session_token']??null,
-                    'challenge_params' => $result['ChallengeParameters']
+                    'session_token' => $credentials['session_token'] ?? null,
                 ];
                 break;
 
-            case CognitoChallengeTypes::SMS_MFA:
+            case CognitoChallengeTypes::NEW_PASSWORD_REQUIRED:
             case CognitoChallengeTypes::SELECT_MFA_TYPE:
-                $returnValue = [
-                    'status' => $result['ChallengeName'],
-                    'session_token' => $result['Session'],
-                    'challenge_params' => $result['ChallengeParameters']
-                ];
-                break;
-
+            case CognitoChallengeTypes::SOFTWARE_TOKEN_MFA:
+            case CognitoChallengeTypes::SMS_MFA:
+            case CognitoChallengeTypes::EMAIL_MFA:
+            case CognitoChallengeTypes::DEVICE_SRP_AUTH:
+            case CognitoChallengeTypes::SELECT_CHALLENGE:
+            case CognitoChallengeTypes::SMS_OTP:
+            case CognitoChallengeTypes::EMAIL_OTP:
+            case CognitoChallengeTypes::WEB_AUTHN:
             default:
-                if (in_array($challengeType, config('cognito.forced_challenge_names'))) {
-                    $returnValue = [
-                        'status' => $result['ChallengeName'],
-                        'session_token' => isset($result['Session']) ? $result['Session'] : null,
-                        'challenge_params' => isset($result['ChallengeParameters']) ? $result['ChallengeParameters'] : null
-                    ];
-                } //End if
+                $returnValue = [
+                    'session_token' => isset($result['Session']) ? $result['Session'] : null
+                ];
                 break;
         } //End switch
 
         //Add username and challenge name into return value
         $returnValue = array_merge($returnValue, [
+            'status' => 'challenge',
             'username' => $credentials['email'],
-            'challenge_name' => $challengeType->value
+            'challenge_name' => $challengeType->value,
+            'challenge_params' => isset($result['ChallengeParameters']) ? $result['ChallengeParameters'] : null,
+            'available_challenges' => isset($result['AvailableChallenges']) ? $result['AvailableChallenges'] : null
         ]);
 
         return $returnValue;
@@ -253,11 +266,12 @@ trait BaseCognitoGuard
      * @param  \Illuminate\Http\Request  $request
      * @param  string  $paramUsername
      * @param  string  $paramPassword
+     * @param  \Ellaisys\Cognito\Enums\CognitoAuthFlowTypes  $authFlow
      * @return array
      */
     final public function buildCognitoPayload(Collection $request,
         string $paramUsername, string $paramPassword,
-        CognitoAuthFlowTypes $authFlowType): Collection
+        CognitoAuthFlowTypes $authFlow): Collection
     {
         $payload = [];
 
@@ -274,7 +288,7 @@ trait BaseCognitoGuard
         if ($userFields) {
             //Iterate all the keys in the request
             $request->each(function($value, $key) use ($userFields, $paramUsername,
-                $paramPassword, &$payload, $authFlowType) {
+                $paramPassword, &$payload, $authFlow) {
                 switch ($key) {
                     case $paramUsername:
                         $payload = array_merge($payload, ['email' => $value]);
@@ -283,10 +297,18 @@ trait BaseCognitoGuard
                     case $paramPassword:
                         $payload = array_merge($payload, ['password' => $value]);
                         break;
+
+                    case 'device_key':
+                        $payload = array_merge($payload, ['device_key' => $value]);
+                        break;
+
+                    case 'challenge_name':
+                        $payload = array_merge($payload, ['challenge_name' => $value]);
+                        break;
                     
                     default:
                         if (array_key_exists($key, $userFields) ||
-                            ($authFlowType == CognitoAuthFlowTypes::USER_SRP_AUTH))
+                            ($authFlow == CognitoAuthFlowTypes::USER_SRP_AUTH))
                         {
                             $payload = array_merge($payload, [$key => $value]);
                         } //End if
@@ -357,12 +379,16 @@ trait BaseCognitoGuard
                 //Iterate all the keys in the request
                 $request->each(function($value) use ($userFields, &$payload) {
                     if (array_key_exists($value['Name'], $userFields)) {
-                        $payload = array_merge($payload, [$userFields[$value['Name']] => $value['Value']]);
+                        $payload = array_merge($payload, [
+                                $userFields[$value['Name']] => $value['Value']
+                            ]);
                     } //End if
 
                     //Add user subject if exists
                     if ($value['Name'] == 'sub') {
-                        $payload = array_merge($payload, [config('cognito.user_subject_uuid') => $value['Value']]);
+                        $payload = array_merge($payload, [
+                            config('cognito.user_subject_uuid') => $value['Value']
+                        ]);
                     } //End if
                 });
             } //End if
@@ -402,7 +428,8 @@ trait BaseCognitoGuard
     /**
      * Attempt Challenge based Authentication
      */
-    final public function attemptBaseChallenge(array $challenge, bool $remember=false) {
+    final public function attemptBaseChallenge(array $challenge): AwsResult
+    {
         try {
             //Reset global variables
             $this->challengeName = null;
@@ -421,35 +448,37 @@ trait BaseCognitoGuard
                     $challengeValue, $username
                 );
 
-            //Check if the result is an instance of AwsResult
-            if (!empty($result) && $result instanceof AwsResult) {
-                //Set value into class param
-                $this->awsResult = $result;
-
-                //Check in case of any challenge
-                if (isset($result['ChallengeName'])) {
-                    $this->challengeName = $result['ChallengeName'];
-                    $this->challengeData = $this->handleCognitoChallenge(
-                            $result, collect(['email' => $username])
-                        );
-                } elseif (isset($result['AuthenticationResult'])) {
-                    //Create claim token
-                    $this->claim = new AwsCognitoClaim($result, null);
-                } else {
-                    throw new HttpException(400, 'ERROR_AWS_COGNITO_MFA_CODE_NOT_PROPER');
-                } //End if
-            } //End if
-    
-            return $result;
-        } catch(CognitoIdentityProviderException $exception) {
-            Log::error('BaseCognitoGuard:attemptBaseChallenge:CognitoIdentityProviderException');
-            throw AwsCognitoException::create($exception);
-        } catch(Exception $e) {
+            return $this->processCognitoResponse($result, collect([
+                'email' => $username,
+                'session_token' => $session
+            ]));
+        } catch(Exception $exception) {
             Log::error('BaseCognitoGuard:attemptBaseChallenge:Exception');
-            throw $e;
+            throw $exception;
         } //Try-catch ends
-            
-        return $result;
+    } //Function ends
+
+    /**
+     * Attempt Refresh Token based Authentication
+     * @param  string  $refreshToken
+     * @param  string  $username
+     * @return AwsResult
+     */
+    final public function attemptRefreshToken(string $refreshToken, string $username,
+        ?string $deviceKey = null, ?array $clientMetadata = null): AwsResult
+    {
+        try {
+            // Refresh the token using AWS Cognito client
+            $result = $this->client->refreshToken($refreshToken, $username, $deviceKey, $clientMetadata);
+
+            return $this->processCognitoResponse($result, collect([
+                'email' => $username,
+                'refresh_token' => $refreshToken
+            ]));
+        } catch(Exception $exception) {
+            Log::error('BaseCognitoGuard:refreshToken:Exception');
+            throw $exception;
+        } //Try-catch ends
     } //Function ends
 
 } //Trait ends

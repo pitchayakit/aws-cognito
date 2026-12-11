@@ -8,12 +8,6 @@
  * file that was distributed with this source code.
  */
 
-use Ellaisys\Cognito\Enums\CognitoChallengeTypes;
-
-$allowPhoneNumber = env('AWS_COGNITO_MFA_SETUP', 'MFA_NONE') === 'MFA_ENABLED' ||
-    in_array(env('AWS_COGNITO_ADD_USER_DELIVERY_MEDIUMS', 'BOTH'), ['SMS', 'BOTH']) ||
-    env('AWS_COGNITO_ALLOW_PHONE_NUMBER', false);
-
 return [
     /*
     |--------------------------------------------------------------------------
@@ -44,7 +38,7 @@ return [
     'app_client_id'     => env('AWS_COGNITO_CLIENT_ID'),
     'app_client_secret' => env('AWS_COGNITO_CLIENT_SECRET'),
     'user_pool_id'      => env('AWS_COGNITO_USER_POOL_ID'),
-    'region'            => env('AWS_COGNITO_REGION', 'us-east-1'),
+    'region'            => env('AWS_COGNITO_REGION', env('AWS_DEFAULT_REGION', 'us-east-1')),
     'version'           => env('AWS_COGNITO_VERSION', 'latest'),
 
     /*
@@ -102,18 +96,18 @@ return [
 
     /*
     |--------------------------------------------------------------------------
-    | AWS Cognito Home Route Name
+    | Cognito Sign In Username Attributes
     |--------------------------------------------------------------------------
+    | This option controls the default cognito sign in username attributes. You
+    | can set the sign in username attributes in your AWS Cognito User Pool
+    | configuration, and the value should be set to an array of allowed values.
+    | The options available are "email" and "phone_number". You can set multiple
+    | options in the array.
     |
-    | This is the home route name where the page redirects post successful
-    | authentication. This will work with and without the MFA enabled using
-    | the AWS Cognito based authentication. This is applicable for web routes
-    | only.
-    |
-    | The default value is set to 'home'.
+    | The default value is set to ['email'], which means only email is allowed.
     |
     */
-    'redirect_to_route_name' => env('AWS_COGNITO_HOME_ROUTE_NAME', 'cognito.home'),
+    'sign_in_username_attributes' => (array) explode(',', env('AWS_COGNITO_USER_SIGN_IN_ATTRIBUTE', 'email')),
 
     /*
     |--------------------------------------------------------------------------
@@ -138,7 +132,7 @@ return [
         'nickname' => null,
         'preferred_username' => null,
         'email' => 'email', //Do Not set this parameter to null
-        'phone_number' => $allowPhoneNumber ? 'phone' : null,
+        'phone_number' => 'phone',
         'gender' => null,
         'birthdate' => null,
         'locale' => null
@@ -158,16 +152,142 @@ return [
 
     /*
     |--------------------------------------------------------------------------
-    | Cognito New User
+    | Allow Phone Number
     |--------------------------------------------------------------------------
     |
-    | This option controls the default cognito when a new user is add to the
-    | User Pool.
-    |
-    | The options available are "NONE", "BOTH", "EMAIL", "SMS"
+    | This option controls whether phone numbers are allowed for Cognito users.
+    | Set this to true to allow phone numbers, or false to disallow them.
     |
     */
-    'add_user_delivery_mediums' => env('AWS_COGNITO_ADD_USER_DELIVERY_MEDIUMS', 'BOTH'),
+    'allow_phone_number' => (bool) env('AWS_COGNITO_ALLOW_PHONE_NUMBER', false),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Cognito Password Policy - Pool Configuration
+    |--------------------------------------------------------------------------
+    | This option defines the default Amazon Cognito User Pool password policy.
+    | You can configure the password policy in your AWS Cognito User Pool and
+    | provide the policy here as a Base64-encoded JSON string.
+    | Note that the minimum length is enforced to be at least 6 characters and
+    | whitespace is not allowed in the password. For more information, refer to
+    | the AWS Cognito documentation for password policies.
+    | https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-properties-cognito-userpool-passwordpolicy.html
+    |
+    | The default policy is:
+    |
+    | {
+    |     "MinimumLength": 8,
+    |     "RequireUppercase": true,
+    |     "RequireLowercase": true,
+    |     "RequireNumbers": true,
+    |     "RequireSymbols": true,
+    |     "TemporaryPasswordValidityDays": 7
+    | }
+    |
+    */
+    'password_policy' => (array) json_decode(base64_decode(env('AWS_COGNITO_PASSWORD_POLICY', 'eyJNaW5pbXVtTGVuZ3RoIjo4LCJSZXF1aXJlVXBwZXJjYXNlIjp0cnVlLCJSZXF1aXJlTG93ZXJjYXNlIjp0cnVlLCJSZXF1aXJlTnVtYmVycyI6dHJ1ZSwiUmVxdWlyZVN5bWJvbHMiOnRydWUsIlRlbXBvcmFyeVBhc3N3b3JkVmFsaWRpdHlEYXlzIjo3fQ=='))),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Cognito Password Uncompromised Check
+    |--------------------------------------------------------------------------
+    | This option controls whether the password uncompromised check is enabled.
+    | Set this to true to enable the check, or false to disable it.
+    | In production environments, it is recommended to enable this check to
+    | ensure that passwords are not compromised.
+    |
+    | The default value is set to false.
+    |
+    */
+    'password_uncompromised_check' => (bool) env('AWS_COGNITO_PASSWORD_UNCOMPROMISED_CHECK', false),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Cognito Sign In Policy - Pool Configuration
+    |--------------------------------------------------------------------------
+    | This option controls the default cognito sign in policy. You can set the
+    | sign in policy in your AWS Cognito User Pool configuration, and the value
+    | should be set to a comma-separated list of allowed sign in policies.
+    | The options available are "PASSWORD", "WEB_AUTHN", "EMAIL_OTP", and
+    | "SMS_OTP". You can set multiple options separated by commas.
+    |
+    | The default value is set to 'PASSWORD', which means only password sign in
+    | is allowed.
+    */
+    'signin_policy' => (array) explode(',', env('AWS_COGNITO_SIGNIN_POLICY', 'PASSWORD')),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Cognito User Pool Device Enabled - Pool Configuration
+    |--------------------------------------------------------------------------
+    | This option controls whether the user pool device feature is enabled.
+    | You can set this in your AWS Cognito User Pool configuration, and the
+    | value should be set to true while creating the user pool.
+    | The default value is set to false.
+    |
+    | Note that enabling this feature requires additional configuration in
+    | your AWS Cognito User Pool shown below by user_pool_device_configuration.
+    | Refer to the AWS Cognito documentation for more details.
+    | https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_DeviceConfigurationType.html#API_DeviceConfigurationType_Contents
+    */
+    'user_pool_device_enabled' => (bool) env('AWS_COGNITO_DEVICE_ENABLED', false),
+    'user_pool_device_configuration' => [
+        'ChallengeRequiredOnNewDevice' => env('AWS_COGNITO_DEVICE_CHALLENGE_REQUIRED_ON_NEW_DEVICE', false),
+        'DeviceOnlyRememberedOnUserPrompt' => env('AWS_COGNITO_DEVICE_ONLY_REMEMBERED_ON_USER_PROMPT', false),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Cognito Allowed Auth Flows - Client Configuration
+    |--------------------------------------------------------------------------
+    | This option controls the default cognito allowed auth flows. You can set
+    | the allowed auth flows in your AWS Cognito User Pool Client configuration,
+    | and the value should be set to a comma-separated list of allowed values.
+    | The options available are "ALLOW_USER_AUTH", "ALLOW_USER_PASSWORD_AUTH",
+    | "ALLOW_REFRESH_TOKEN_AUTH", "ALLOW_CUSTOM_AUTH", "ALLOW_USER_SRP_AUTH",
+    | "ALLOW_ADMIN_USER_PASSWORD_AUTH".
+    | The default value is set as below to allow password based authentication
+    | and refresh token authentication.
+    */
+    'allowed_auth_flows' => (array) explode(',', env('AWS_COGNITO_ALLOWED_AUTH_FLOWS', 'ALLOW_REFRESH_TOKEN_AUTH,ALLOW_USER_PASSWORD_AUTH')),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Cognito Enable Token Revocation - Client Configuration
+    |--------------------------------------------------------------------------
+    | This option controls the default cognito enable token revocation. You can
+    | set the enable token revocation in your AWS Cognito User Pool Client
+    | configuration, and the value should be set to true or false.
+    | Setting to false will disable the token revocation feature, which means
+    | that the token revocation or forced logout will not occur.
+    | The default value is set to true.
+    */
+    'enable_token_revocation' => (bool) env('AWS_COGNITO_ENABLE_TOKEN_REVOCATION', true),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Cognito Auth Session Validity - Client Configuration
+    |--------------------------------------------------------------------------
+    | This option controls the default cognito auth session validity. You can
+    | set the auth session validity in your AWS Cognito User Pool Client
+    | configuration, and the value should be set to an integer value in seconds.
+    | The default value is set to 180 seconds (3 minutes).
+    */
+    'auth_session_validity' => (int) env('AWS_COGNITO_AUTH_SESSION_VALIDITY', 180),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Cognito New User - Desired Delivery Mediums
+    |--------------------------------------------------------------------------
+    | This option controls the delivery medium for the welcome message when a
+    | new user is added to the User Pool.
+    | Set EMAIL if email will be used to send the welcome message, else SMS if
+    | the phone number will be used.
+    |
+    | The options available are "EMAIL", "SMS"
+    |
+    */
+    'desired_delivery_mediums' => (array) explode(',', env('AWS_COGNITO_DESIRED_DELIVERY_MEDIUMS', 'SMS,EMAIL')),
 
     /*
     |--------------------------------------------------------------------------
@@ -184,38 +304,53 @@ return [
 
     /*
     |--------------------------------------------------------------------------
-    | Cognito MFA Setup and configurations
+    | Registration Enabled
     |--------------------------------------------------------------------------
-    |
-    | This option controls the cognito MFA configuration to be used for the
-    | users in the User Pool. The options available are "MFA_NONE" and
-    | "MFA_ENABLED". The default value is set to "MFA_NONE" which means that
-    | the MFA is not enabled for the users.
-    |
-    | MFA_NONE, MFA_ENABLED
+    | This option controls whether self registration is enabled for new users.
+    | Set to true to allow self registration, or false to disable it.
     |
     */
-    'mfa_setup' => env('AWS_COGNITO_MFA_SETUP', 'MFA_NONE'),
-    'force_mfa_code_route_name' => env('AWS_COGNITO_MFA_CODE_ROUTE_NAME', 'cognito.form.login'),
+    'registration_enabled' => (bool) env('AWS_COGNITO_REGISTRATION_ENABLED', true),
 
     /*
     |--------------------------------------------------------------------------
-    | Cognito MFA Types supported
+    | Cognito MFA Setup and Configuration
     |--------------------------------------------------------------------------
     |
-    | This option controls the default cognito MFA types allowed if the MFA is
-    | enabled for the user. The options available are "EMAIL_MFA", "SMS_MFA",
-    | "SOFTWARE_TOKEN_MFA" and "WEB_AUTHN".
-    | The default value is set to "SOFTWARE_TOKEN_MFA".
+    | This option controls the MFA configuration for the Cognito User Pool.
+    | Supported values are "OFF", "ON", and "OPTIONAL". The default value is
+    | "OFF", which disables MFA for all users.
     |
-    | You can set one or more MFA types as per your requirements.
-    | In case you want to allow both the MFA types, you can set the value to
-    | "SMS_MFA,SOFTWARE_TOKEN_MFA,WEB_AUTHN" separated by comma.
+    | Setting this option to "ON" requires users to configure MFA during
+    | registration or at sign-in before they can continue.
     |
-    | The first MFA type in the list will be set as preferred MFA type.
+    | Setting this option to "OPTIONAL" allows users to enable MFA after
+    | signing in. They can configure it immediately, skip the setup, or
+    | enable it later from their profile settings.
+    |
+    | Valid values: OFF, ON, OPTIONAL
     |
     */
-    'mfa_type' => env('AWS_COGNITO_MFA_TYPE', 'SOFTWARE_TOKEN_MFA'),
+    'mfa_setup' => env('AWS_COGNITO_MFA_SETUP', 'OFF'),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Cognito MFA Types
+    |--------------------------------------------------------------------------
+    |
+    | This option controls the MFA methods available to users when MFA is
+    | enabled. Supported values are "EMAIL_MFA", "SMS_MFA",
+    | "SOFTWARE_TOKEN_MFA", and "WEB_AUTHN". The default value is
+    | "SOFTWARE_TOKEN_MFA".
+    |
+    | Specify one or more MFA types separated by commas, for example:
+    | "SMS_MFA,SOFTWARE_TOKEN_MFA,WEB_AUTHN".
+    |
+    | When multiple MFA types are configured, the first value in the list is
+    | used as the preferred MFA method.
+    |
+    */
+    'mfa_type' => (array) explode(',', env('AWS_COGNITO_MFA_TYPE', 'SOFTWARE_TOKEN_MFA')),
 
     /*
     |--------------------------------------------------------------------------
@@ -268,11 +403,11 @@ return [
     | verification. When set to false, passkeys will not be available for the
     | authentication.
     |
-    | Factor configuration is set to 'MULTI_FACTOR_WITH_USER_VERIFICATION'.
-    | Sets whether passkeys can be used as multi-factor authentication (MFA).
-    | When set to MULTI_FACTOR_WITH_USER_VERIFICATION, passkey authentication
-    | with user verification satisfies MFA requirements. When set to
-    | 'SINGLE_FACTOR' or not set, passkeys are a single authentication factor.
+    | Factor configuration sets whether passkeys can be used as multi-factor
+    | authentication (MFA). When set to MULTI_FACTOR_WITH_USER_VERIFICATION,
+    | passkey authentication with user verification satisfies MFA requirements.
+    | When set to 'SINGLE_FACTOR', passkeys are a single authentication factor.
+    | Default is set to 'SINGLE_FACTOR'.
     |
     | Relying party id is set to null. The relying party is the server that
     | verifies the authentication assertion from the passkey. This is typically
@@ -285,11 +420,11 @@ return [
     | encourages it.
     |
     */
-    'allow_passkeys' => env('AWS_COGNITO_ALLOW_PASSKEYS', false),
+    'allow_passkeys' => (bool) env('AWS_COGNITO_ALLOW_PASSKEYS', false),
     'web_authn_mfa_configuration' => [
-        'FactorConfiguration' => env('AWS_COGNITO_WEB_AUTHN_FACTOR_CONFIGURATION', 'MULTI_FACTOR_WITH_USER_VERIFICATION'),
+        'FactorConfiguration' => env('AWS_COGNITO_WEB_AUTHN_FACTOR_CONFIGURATION', 'SINGLE_FACTOR'),
         'RelyingPartyId' => env('AWS_COGNITO_WEB_AUTHN_RELYING_PARTY_ID', 'localhost'),
-        'UserVerificationMethod' => env('AWS_COGNITO_WEB_AUTHN_USER_VERIFICATION_METHOD', 'preferred'),
+        'UserVerification' => env('AWS_COGNITO_WEB_AUTHN_USER_VERIFICATION', 'preferred'),
     ],
 
     /*
@@ -319,63 +454,20 @@ return [
 
     /*
     |--------------------------------------------------------------------------
-    | Cognito Challenge Status Names for Forced Password Change.
+    | Cache Prefix
     |--------------------------------------------------------------------------
     |
-    | This option controls the package action based on the Challenge Status
-    | received from the AWS Cognito Authentication. If the challenge status
-    | is 'NEW_PASSWORD_REQUIRED' and/or 'RESET_REQUIRED', this
-    | configuration will force the user to change their password.
+    | This option controls the cache prefix used for storing values such that
+    | it does not cause any conflict with your existing cache keys. This is
+    | particularly useful when you have multiple applications sharing the same
+    | cache store.
+    | In most cases, you will not need to change this value, but you can set
+    | it as per your requirements.
     |
     */
-    'forced_challenge_names' => [
-        CognitoChallengeTypes::NEW_PASSWORD_REQUIRED,
-        CognitoChallengeTypes::RESET_REQUIRED
+    'cache_prefix' => [
+        'srp' => env('AWS_COGNITO_CACHE_PREFIX_SRP', 'aws.cognito.srp')
     ],
-
-    /*
-    |--------------------------------------------------------------------------
-    | Force Password Change by the User based on Cognito Status in Web Request
-    | (Session Guard)
-    |--------------------------------------------------------------------------
-    |
-    | This setting controls the action, in case the AWS Cognito authentication
-    | response includes the Challenge Names defined by 'forced_challenge_names'
-    | configuration in this file. The below flag, if set to 'true', will force
-    | the web application user to be directed to certain route view/page.
-    |
-    | In case the route name needs to be changed, you can set the below parameter
-    | and map it in web.php route page.
-    |
-    */
-    'force_password_change_web' => env('AWS_COGNITO_FORCE_PASSWORD_CHANGE_WEB', true),
-    'force_redirect_route_name' => env('AWS_COGNITO_FORCE_PASSWORD_ROUTE_NAME', 'cognito.form.change.password'),
-
-    /*
-    |--------------------------------------------------------------------------
-    | Force Password Change by User based on Cognito Status in API Request (Token Guard)
-    |--------------------------------------------------------------------------
-    |
-    | This setting controls the action, in case the AWS Cognito authentication
-    | response includes the Challenge Names defined by 'forced_challenge_names'
-    | configuration in this file. The below flag, if set to 'true', will force
-    | the user requesting API authentication by sharing the data required for
-    | changing the password.
-    |
-    */
-    'force_password_change_api' => env('AWS_COGNITO_FORCE_PASSWORD_CHANGE_API', true),
-
-    /*
-    |--------------------------------------------------------------------------
-    | Force Auto Password Update based on Cognito Status in API Request (Token Guard)
-    |--------------------------------------------------------------------------
-    |
-    | This option enables the password to be auto updated into the AWS Cognito
-    | User Pool. This feature will work only if the 'force_password_change_api'
-    | is set to false.
-    |
-    */
-    'force_password_auto_update_api' => env('AWS_COGNITO_FORCE_PASSWORD_AUTO_UPDATE_API', false),
 
     /*
     |--------------------------------------------------------------------------
@@ -425,7 +517,7 @@ return [
     | send it to the user via email or SMS
     |
     */
-    'force_new_user_password' => env('AWS_COGNITO_FORCE_NEW_USER_PASSWORD', true),
+    'force_new_user_password' => (bool) env('AWS_COGNITO_FORCE_NEW_USER_PASSWORD', true),
 
     /*
     |--------------------------------------------------------------------------
@@ -464,17 +556,6 @@ return [
 
     /*
     |--------------------------------------------------------------------------
-    | Registration Type
-    |--------------------------------------------------------------------------
-    | This option controls the registration type for new users. The options
-    | available are "register" and "invite". The default value is set to
-    | "register".
-    |
-    */
-    'registration_type' => env('AWS_COGNITO_REGISTRATION_TYPE', 'register'),
-
-    /*
-    |--------------------------------------------------------------------------
     | Views
     |--------------------------------------------------------------------------
     | This option controls the views for the package. You can set the layout
@@ -498,6 +579,39 @@ return [
            'home_page' => env('AWS_COGNITO_HOME_ROUTE_NAME', 'cognito.home'),
            'register_page' => env('AWS_COGNITO_REGISTER_PAGE', 'cognito.form.register'),
            'register_verify_page' => env('AWS_COGNITO_VERIFY_REGISTER_PAGE', 'cognito.form.register.verify'),
+           'password_forgot_page' => env('AWS_COGNITO_PASSWORD_FORGOT_PAGE', 'cognito.form.password.forgot'),
+           'password_reset_page' => env('AWS_COGNITO_PASSWORD_RESET_PAGE', 'cognito.form.password.reset'),
+           'challenge_page' => env('AWS_COGNITO_CHALLENGE_PAGE', 'cognito.form.login.step'),
         ]
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | SRP Parameters
+    |--------------------------------------------------------------------------
+    | This option controls the SRP parameters used for the authentication. These
+    | parameters are used for the SRP authentication flow with AWS Cognito. The
+    | default values are set to the recommended values for the SRP authentication.
+    |
+    */
+    'srp_parameters' => [
+        // Generator value (as hex)
+        'G_HEX' => env('AWS_COGNITO_SRP_G_HEX', '2'),
+
+        // Large prime number (as hex) - 3072-bit group from AWS Cognito
+        'N_HEX' => env('AWS_COGNITO_SRP_N_HEX', 'FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3BE39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF6955817183995497CEA956AE515D2261898FA051015728E5A8AAAC42DAD33170D04507A33A85521ABDF1CBA64ECFB850458DBEF0A8AEA71575D060C7DB3970F85A6E1E4C7ABF5AE8CDB0933D71E8C94E04A25619DCEE3D2261AD2EE6BF12FFA06D98A0864D87602733EC86A64521F2B18177B200CBBE117577A615D6C770988C0BAD946E208E24FA074E5AB3143DB5BFCE0FD108E4B82D120A93AD2CAFFFFFFFFFFFFFFFF'),
+    ],
+
+    /**
+     * ------------------------------------------------------------------------
+     * Middleware Aliases
+     * ------------------------------------------------------------------------
+     * This option controls the middleware aliases for the package. You can set
+     * the middleware aliases for the package here.
+     *
+     * The default value is set to 'aws-cognito'.
+     */
+    'middleware_aliases' => [
+        'aws-cognito' => \Ellaisys\Cognito\Http\Middleware\AwsCognitoAuthenticate::class
     ]
 ];

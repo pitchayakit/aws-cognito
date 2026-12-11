@@ -24,9 +24,15 @@ use Ellaisys\Cognito\Services\JsonResponseService;
 use Ellaisys\Cognito\Http\Parser\Parser;
 use Ellaisys\Cognito\Http\Parser\AuthHeaders;
 use Ellaisys\Cognito\Http\Parser\ClaimSession;
+use Ellaisys\Cognito\Http\Middleware\AwsCognitoAuthenticate;
+
+use Ellaisys\Cognito\Views\Components;
+
+use Ellaisys\Cognito\Console\PoolCommand;
 
 use Ellaisys\Cognito\Providers\StorageProvider;
 
+use Illuminate\Routing\Router;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Auth;
@@ -53,7 +59,7 @@ class AwsCognitoServiceProvider extends ServiceProvider
      *
      * @return void
      */
-    public function register()
+    public function register(): void
     {
         //Set Laravel Version
         $this->setLaravelVersion();
@@ -64,11 +70,14 @@ class AwsCognitoServiceProvider extends ServiceProvider
         //Register Alias
         $this->registerAliases();
 
+        //Register Middleware Alias
+        $this->registerMiddlewareAlias();
+
         //Register Cognito Exception Handler
         $this->registerCognitoExceptionHandler();
     } //Function ends
 
-    public function boot()
+    public function boot(): void
     {
         //Register publishing
         $this->registerPublishing();
@@ -98,6 +107,9 @@ class AwsCognitoServiceProvider extends ServiceProvider
         //Set Blade Components
         $this->registerBladeComponents();
 
+        //Register Providers
+        $this->registerProviders();
+
         //Route::mixin();
     } //Function ends
 
@@ -124,20 +136,27 @@ class AwsCognitoServiceProvider extends ServiceProvider
     protected function registerPublishing()
     {
         if ($this->app->runningInConsole()) {
-            //Publish config
+            // Publish config
             $this->publishes([
                 __DIR__ . '/../../config/cognito.php' => $this->app->configPath('cognito.php'),
             ], 'config');
 
+            // Publish Migrations
             $this->publishes([
                 __DIR__ . '/../../database/migrations' => $this->app->databasePath('migrations'),
             ], 'migrations');
 
+            // Publish Views
             $this->publishes([
                 __DIR__ . '/../../resources/views' => $this->app->resourcePath('views/vendor/ellaisys/aws-cognito'),
             ], 'views');
 
-            //Publish Controllers
+            // Publish JavaScripts
+            $this->publishes([
+                __DIR__ . '/../../dist/' => public_path('vendor/ellaisys/aws-cognito/'),
+            ], 'cognito-assets');
+
+            // Publish Controllers
             $this->publishes([
                 __DIR__ . '/../../src/Http/Controllers/' => app_path('Http/Controllers/')
             ], 'controllers');
@@ -253,15 +272,17 @@ class AwsCognitoServiceProvider extends ServiceProvider
         $this->app->singleton(AwsCognitoJwksService::class, function () {
             return new AwsCognitoJwksService(
                 config('cognito.region'),
-                config('cognito.user_pool_id')
+                config('cognito.user_pool_id', null)
             );
         });
 
         //AWS SRP Service
-        $this->app->singleton(AwsCognitoSrpService::class, function () {
+        $this->app->singleton(AwsCognitoSrpService::class, function (Application $app) {
             return new AwsCognitoSrpService(
-                config('cognito.user_pool_id'),
-                config('cognito.app_client_id')
+                $app['ellaisys.aws.cognito.provider.storage'],
+                config('cognito.cache_prefix.srp'),
+                config('cognito.app_client_id', null),
+                config('cognito.user_pool_id', null)
             );
         });
     } //Function ends
@@ -288,9 +309,9 @@ class AwsCognitoServiceProvider extends ServiceProvider
             //Instancite the AWS Cognito Client
             return new AwsCognitoClient(
                 new CognitoIdentityProviderClient($aws_config),
-                config('cognito.app_client_id'),
-                config('cognito.app_client_secret'),
-                config('cognito.user_pool_id'),
+                config('cognito.app_client_id', null),
+                config('cognito.app_client_secret', null),
+                config('cognito.user_pool_id', null),
                 config('cognito.app_client_secret_allow', true)
             );
         });
@@ -357,6 +378,8 @@ class AwsCognitoServiceProvider extends ServiceProvider
         if (AwsCognito::$registersViews) {
             $this->loadViewsFrom(__DIR__ . '/../../resources/views', 'cognito');
         }
+
+        $this->loadTranslationsFrom(__DIR__ . '/../../resources/lang', 'cognito');
     } //Function ends
 
     /**
@@ -376,9 +399,14 @@ class AwsCognitoServiceProvider extends ServiceProvider
      */
     protected function registerBladeComponents()
     {
-        //Provision to register blade components and directives
+        //Provision to register all blade components and directives
         Blade::componentNamespace('Ellaisys\\Cognito\\Views\\Components', 'cognito');
 
+        //Register individual blade components
+        Blade::component('cognito::challenge', Components\Challenge::class);
+        Blade::component('cognito::passkey-webauthn', Components\PasskeyWebAuthn::class);
+        Blade::component('cognito::device-auth', Components\DeviceAuth::class);
+        Blade::component('cognito::mfa-auth', Components\MfaAuth::class);
     } //Function ends
 
     /**
@@ -398,5 +426,38 @@ class AwsCognitoServiceProvider extends ServiceProvider
         $this->app->alias('ellaisys.aws.cognito.exception', AwsCognitoExceptionHandler::class);
 
     } //Function ends
-    
+
+    /**
+     * Register providers.
+     *
+     * @return void
+     */
+    protected function registerProviders(): void
+    {
+        $this->app->register(ConsoleServiceProvider::class);
+        $this->app->register(PasswordServiceProvider::class);
+    } //Function ends
+
+    /**
+     * Register the middleware alias for the package.
+     *
+     * @return void
+     */
+    protected function registerMiddlewareAlias(): void
+    {
+        $aliases = $this->app['config']->get('cognito.middleware_aliases', []);
+
+        if (!empty($aliases) && is_array($aliases)) {
+            $this->app->afterResolving(Router::class, function (Router $router) use ($aliases) {
+                foreach ($aliases as $name => $class) {
+                    if (method_exists($router, 'aliasMiddleware')) {
+                        $router->aliasMiddleware($name, $class);
+                    } else {
+                        $router->middleware($name, $class);
+                    }
+                } //Loop ends
+            });
+        } //End if
+    } //Function ends
+
 } //Class ends

@@ -14,7 +14,7 @@
             <input id="username" type="email"
                 class="form-control @error('username') is-invalid @enderror @if($usernameValue) is-valid @endif"
                 name="username" value="{{ old('username', $usernameValue) }}"
-                @if($usernameValue) readonly autocomplete="off" @else required autocomplete="email" autofocus @endif />
+                @if($usernameValue) readonly autocomplete="off" @else required autocomplete="email" @endif />
 
             @error('username')
                 <span class="invalid-feedback" role="alert">
@@ -36,7 +36,7 @@
                 {{ __('Login with password') }}
             </button>
 
-            @if (Route::has('cognito.form.register'))
+            @if (Route::has('cognito.form.register') && config('cognito.registration_enabled', true))
                 <a class="btn btn-link float-end" href="{{ route('cognito.form.register') }}">
                     {{ __('Register?') }}
                 </a>
