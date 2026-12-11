@@ -155,7 +155,11 @@ class CognitoSessionGuard extends SessionGuard implements StatefulGuard
             // Process the AWS Cognito response
             $returnValue = $this->processAwsResult($responseCognito, true, $remember);
         } catch (Exception $exception) {
-            Log::error('CognitoSessionGuard:attempt:Exception');
+            //Skip logging for client-side (4xx) Cognito errors such as invalid credentials
+            $statusCode = ($exception instanceof AwsCognitoException) ? $exception->getStatusCode() : null;
+            if (is_null($statusCode) || $statusCode < 400 || $statusCode >= 500) {
+                Log::error('CognitoSessionGuard:attempt:Exception');
+            } //End if
 
             // Fire failed attempt
             $this->fireFailedEvent($user, $credentials);

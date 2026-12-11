@@ -66,7 +66,11 @@ trait ManageUserAuthAction
 
             return $this->client->initiateAuth($payload);
         } catch (CognitoIdentityProviderException $exception) {
-            Log::error('ManageUserAuthAction:initiateAuth:CognitoIdentityProviderException');
+            //Skip logging for client-side (4xx) errors such as invalid credentials
+            $statusCode = $exception->getStatusCode();
+            if (is_null($statusCode) || $statusCode < 400 || $statusCode >= 500) {
+                Log::error('ManageUserAuthAction:initiateAuth:CognitoIdentityProviderException');
+            } //End if
             throw AwsCognitoException::create($exception);
         } //Try-catch ends
     } //Function ends

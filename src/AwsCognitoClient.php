@@ -231,7 +231,12 @@ class AwsCognitoClient
                 );
             } //End if
         } catch (Exception $exception) {
-            Log::error('AwsCognitoClient:authenticate:Exception');
+            //Skip logging for client-side (4xx) Cognito errors such as invalid credentials
+            $statusCode = ($exception instanceof AwsCognitoException) ? $exception->getStatusCode() : null;
+            if (is_null($statusCode) || $statusCode < 400 || $statusCode >= 500) {
+                Log::error('AwsCognitoClient:authenticate:Exception');
+            } //End if
+
             throw $exception;
         } //Try-catch ends
 
