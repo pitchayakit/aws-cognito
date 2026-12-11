@@ -352,7 +352,11 @@ trait BaseCognitoGuard
     
             return $user;
         } catch (InvalidUserException | NoLocalUserException | Exception $e) {
-            Log::error('BaseCognitoGuard:setLocalUserData:Exception');
+            //Name the Cognito account, so a user with no local record can be found
+            Log::error('BaseCognitoGuard:setLocalUserData:Exception', [
+                'sub' => $this->claim?->getSub(),
+                'username' => $this->claim?->getUsername(),
+            ]);
             throw $e;
         } //End try-catch
     } //Function ends
